@@ -404,7 +404,38 @@ func ComputeZones(ctx context.Context, client *elasticsearch.Client, dvfIndex, z
 		}
 	}
 	slog.Info("dvf_zones_computed", "success", success, "errors", failed)
+	if failed == 0 {
+		if err := removeStaleZones(ctx, client, zonesAlias, calculeLe, success); err != nil {
+			slog.Error("dvf_zones_stale_removal_failed", "error", err.Error())
+		}
+	}
 	return success, failed, nil
+}
+
+// removeStaleZones supprime les zones qu'un calcul complet n'a pas réécrites :
+// une zone sans vente sous la règle actuelle garderait sinon ses anciens prix.
+// Garde-fou : plus de zones périmées que de zones calculées trahit un index DVF
+// incomplet, pas une évolution des données.
+func removeStaleZones(ctx context.Context, client *elasticsearch.Client, zonesAlias, calculeLe string, computed int) error {
+	query := map[string]any{"bool": map[string]any{"should": []any{
+		map[string]any{"range": map[string]any{"calcule_le": map[string]any{"lt": calculeLe}}},
+		map[string]any{"bool": map[string]any{"must_not": []any{
+			map[string]any{"exists": map[string]any{"field": "calcule_le"}},
+		}}},
+	}, "minimum_should_match": 1}}
+	stale, err := esx.CountQuery(ctx, client, zonesAlias, query)
+	if err != nil || stale == 0 {
+		return err
+	}
+	if stale > int64(computed) {
+		slog.Warn("dvf_zones_stale_removal_skipped", "stale", stale, "computed", computed)
+		return nil
+	}
+	deleted, err := esx.DeleteByQuery(ctx, client, zonesAlias, query)
+	if err == nil {
+		slog.Info("dvf_zones_stale_removed", "deleted", deleted)
+	}
+	return err
 }
 
 // ZonesAreComputed indique si le calcul des zones est allé à son terme : on

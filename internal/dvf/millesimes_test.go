@@ -179,6 +179,24 @@ func TestRepublicationRemovesOnlyTheYearsWithdrawnRows(t *testing.T) {
 	}
 }
 
+func TestStaleZonesAreRemovedUnlessTheyOutnumberTheFreshOnes(t *testing.T) {
+	for stale, wantDelete := range map[int]bool{0: false, 59: true, 101: false} {
+		es := &fakeES{stale: stale}
+		client, recorder := estest.New(t, es.handle(t))
+
+		if err := removeStaleZones(t.Context(), client, "zones", "2026-11-21T10:00:00.000000+00:00", 100); err != nil {
+			t.Fatal(err)
+		}
+
+		deletes := recorder.Find("POST", "/zones/_delete_by_query")
+		if (len(deletes) == 1) != wantDelete {
+			t.Errorf("%d zones périmées sur 100 : %d suppressions", stale, len(deletes))
+		} else if wantDelete && !strings.Contains(string(deletes[0].Body), `"calcule_le":{"lt":"2026-11-21T10:00:00.000000+00:00"}`) {
+			t.Errorf("seules les zones d'un calcul antérieur sont supprimées : %s", deletes[0].Body)
+		}
+	}
+}
+
 func bulkBodies(recorder *estest.Recorder) string {
 	var all strings.Builder
 	for _, request := range recorder.Find("POST", "/_bulk") {
