@@ -5,10 +5,10 @@
 // et dpe) :
 //
 //   - DVF : un fichier national annuel `full.csv.gz` par millésime. Le miroir
-//     `geo-dvf/latest` ne conserve que les cinq derniers millésimes glissants
-//     (à ce jour : 2021 à 2025, les années antérieures y renvoient 404) ;
-//     l'année N n'est pas encore disponible en cours d'année N, d'où un défaut
-//     sur le dernier millésime complet.
+//     `geo-dvf/latest` ne publie que les cinq derniers millésimes glissants :
+//     les millésimes sont donc lus dans son index à chaque cycle, et chaque
+//     fichier est archivé (DVF_ARCHIVE_DIR) pour qu'une année retirée par
+//     l'État reste conservée et recalculable.
 //   - DPE : l'identifiant de dataset ADEME data-fair n'est pas un slug stable
 //     ("dpe-v2-logements-existants" renvoie 404) mais un identifiant opaque
 //     propre au catalogue ; il doit être re-vérifié périodiquement via
@@ -32,6 +32,8 @@ const (
 	IngestionJob = "job"
 )
 
+const defaultDVFIndexURL = "https://files.data.gouv.fr/geo-dvf/latest/csv/"
+
 const defaultDPEDataURL = "https://data.ademe.fr/data-fair/api/v1/datasets/meg-83tjwtg8dyz4vv7h1dqe"
 
 // Settings est la configuration complète de l'API.
@@ -46,12 +48,15 @@ type Settings struct {
 	// laisserait les données se périmer en silence.
 	IngestionMode string
 
-	DVFYearStart int
-	DVFYearEnd   int
-	// DVFDataURL, si renseignée, remplace les URLs construites depuis les
-	// millésimes (une seule URL).
+	// DVFIndexURL est l'index des millésimes publiés (un dossier par année).
+	DVFIndexURL string
+	// DVFDataURL, si renseignée, remplace les millésimes publiés (une seule
+	// URL, sans archive) : réservé au développement.
 	DVFDataURL string
-	DPEDataURL string
+	// DVFArchiveDir, si renseigné, reçoit une copie de chaque fichier annuel
+	// téléchargé (`<année>.csv.gz`), conservée après son retrait de la source.
+	DVFArchiveDir string
+	DPEDataURL    string
 
 	// Durées de cache HTTP des réponses de lecture. Les données ne bougent qu'au
 	// rythme du polling (au mieux quotidien) : servir une réponse d'il y a une
@@ -75,7 +80,9 @@ func Load() (Settings, error) {
 		ES:            esSettings,
 		Addr:          ":" + core.String("PORT", "8000"),
 		IngestionMode: core.String("INGESTION_MODE", IngestionInProcess),
+		DVFIndexURL:   core.String("DVF_INDEX_URL", defaultDVFIndexURL),
 		DVFDataURL:    core.String("DVF_DATA_URL", ""),
+		DVFArchiveDir: core.String("DVF_ARCHIVE_DIR", ""),
 		DPEDataURL:    core.String("DPE_DATA_URL", defaultDPEDataURL),
 	}
 	if settings.IngestionMode != IngestionInProcess && settings.IngestionMode != IngestionJob {
@@ -88,8 +95,6 @@ func Load() (Settings, error) {
 		def int
 		set func(int)
 	}{
-		{"DVF_YEAR_START", 2021, func(v int) { settings.DVFYearStart = v }},
-		{"DVF_YEAR_END", 2025, func(v int) { settings.DVFYearEnd = v }},
 		{"HTTP_CACHE_MAX_AGE_SECONDS", 3600, func(v int) { settings.HTTPCacheMaxAge = seconds(v) }},
 		{"HTTP_CACHE_STALE_WHILE_REVALIDATE_SECONDS", 86400,
 			func(v int) { settings.HTTPCacheStaleWhileRevalidate = seconds(v) }},
@@ -107,20 +112,6 @@ func Load() (Settings, error) {
 }
 
 func seconds(n int) time.Duration { return time.Duration(n) * time.Second }
-
-// DVFDataURLs retourne les URLs des fichiers DVF nationaux pour chaque
-// millésime de DVFYearStart à DVFYearEnd inclus, sauf override explicite (une
-// seule URL).
-func (s Settings) DVFDataURLs() []string {
-	if s.DVFDataURL != "" {
-		return []string{s.DVFDataURL}
-	}
-	var urls []string
-	for year := s.DVFYearStart; year <= s.DVFYearEnd; year++ {
-		urls = append(urls, fmt.Sprintf("https://files.data.gouv.fr/geo-dvf/latest/csv/%d/full.csv.gz", year))
-	}
-	return urls
-}
 
 // Alias retourne l'alias Elasticsearch d'un domaine (ex. "dvf" → "openhexa-immo-dvf").
 func (s Settings) Alias(domain string) string { return s.ES.IndexPrefix + "-" + domain }

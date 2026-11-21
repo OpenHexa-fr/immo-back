@@ -111,12 +111,12 @@ func TestParseBBox(t *testing.T) {
 
 func TestBuildSort(t *testing.T) {
 	tests := map[Sort]string{
-		SortPrix:       `[{"valeur_fonciere":"asc"},{"_seq_no":"asc"}]`,
-		SortSurface:    `[{"surface_reelle_bati":"desc"},{"_seq_no":"asc"}]`,
-		SortRecent:     `[{"date_mutation":"desc"},{"_seq_no":"asc"}]`,
-		SortPertinence: `[{"date_mutation":"desc"},{"_seq_no":"asc"}]`,
+		SortPrix:       `[{"valeur_fonciere":"asc"},{"doc_id":"asc"},{"_seq_no":"asc"}]`,
+		SortSurface:    `[{"surface_reelle_bati":"desc"},{"doc_id":"asc"},{"_seq_no":"asc"}]`,
+		SortRecent:     `[{"date_mutation":"desc"},{"doc_id":"asc"},{"_seq_no":"asc"}]`,
+		SortPertinence: `[{"date_mutation":"desc"},{"doc_id":"asc"},{"_seq_no":"asc"}]`,
 		// Sans position, le tri par distance retombe sur le tri par défaut.
-		SortDistance: `[{"date_mutation":"desc"},{"_seq_no":"asc"}]`,
+		SortDistance: `[{"date_mutation":"desc"},{"doc_id":"asc"},{"_seq_no":"asc"}]`,
 	}
 	for tri, want := range tests {
 		payload, _ := json.Marshal(BuildSort(SearchParams{Tri: tri}))

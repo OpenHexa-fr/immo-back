@@ -41,21 +41,26 @@ func TestDataVersionIsFetchedOnceWithinItsTTL(t *testing.T) {
 	}
 }
 
-func TestUnreachableClusterDisablesTheETagWithoutCaching(t *testing.T) {
+func TestUnreachableClusterDisablesTheETagForOneTTL(t *testing.T) {
+	calls := 0
 	fail := true
 	version := "v1"
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	cache := NewDataVersion(time.Minute, func(context.Context) (*string, error) {
+		calls++
 		if fail {
 			return nil, errors.New("injoignable")
 		}
 		return &version, nil
 	})
+	cache.now = func() time.Time { return now }
 
-	if cache.Get(t.Context()) != nil {
-		t.Error("version indisponible : nil attendu")
+	if cache.Get(t.Context()) != nil || cache.Get(t.Context()) != nil || calls != 1 {
+		t.Errorf("cluster injoignable : nil attendu, une seule tentative par TTL (%d)", calls)
 	}
 	fail = false
+	now = now.Add(2 * time.Minute)
 	if got := cache.Get(t.Context()); got == nil || *got != "v1" {
-		t.Error("un échec ne doit pas être mis en cache")
+		t.Error("la version doit revenir à l'expiration du TTL")
 	}
 }

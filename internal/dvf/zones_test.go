@@ -55,6 +55,14 @@ func (z *zonesServer) handler(t *testing.T) http.HandlerFunc {
 			estest.JSON(w, 200, map[string]any{"errors": false, "items": items})
 			return
 		}
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte("derniere_vente")) {
+			// Dernière vente indexée : 15 juin 2025, fenêtre de la carte 2021-2025.
+			estest.JSON(w, 200, map[string]any{"aggregations": map[string]any{
+				"derniere_vente": map[string]any{"value": 1749945600000.0},
+			}})
+			return
+		}
 		var buckets []any
 		if len(z.pages) > 0 {
 			buckets, z.pages = z.pages[0], z.pages[1:]
@@ -140,11 +148,21 @@ func TestComputeZonesFollowsCompositePaginationAndPlausibleQuery(t *testing.T) {
 	if _, _, err := ComputeZones(t.Context(), client, "dvf", "dvf-zones"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(bodies[1], `"after":{"code":"59"}`) {
-		t.Errorf("la deuxième page doit reprendre après la première : %s", bodies[1])
+	// bodies[0] : recherche de la dernière vente ; puis les pages composite.
+	if !strings.Contains(bodies[2], `"after":{"code":"59"}`) {
+		t.Errorf("la deuxième page doit reprendre après la première : %s", bodies[2])
 	}
-	if !strings.Contains(bodies[0], `{"range":{"prix_m2":{"gte":10,"lte":50000}}}`) {
-		t.Errorf("bornes de plausibilité absentes : %s", bodies[0])
+	if !strings.Contains(bodies[1], `{"range":{"prix_m2":{"gte":10,"lte":50000}}}`) {
+		t.Errorf("bornes de plausibilité absentes : %s", bodies[1])
+	}
+	// La carte résume les 5 derniers millésimes ; les séries couvrent tout l'historique.
+	if !strings.Contains(bodies[1], `{"range":{"date_mutation":{"gte":"2021-01-01"}}}`) {
+		t.Errorf("fenêtre de la carte absente : %s", bodies[1])
+	}
+	for _, body := range bodies[2:] {
+		if strings.Contains(body, `"date_histogram"`) && strings.Contains(body, `"date_mutation":{"gte"`) {
+			t.Errorf("une série ne doit pas être bornée : %s", body)
+		}
 	}
 	if len(server.documents) != 2 {
 		t.Errorf("%d documents", len(server.documents))

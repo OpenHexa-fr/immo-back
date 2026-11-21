@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/elastic/go-elasticsearch/v8"
+	"github.com/elastic/go-elasticsearch/v9"
 
 	"github.com/openhexa-fr/core/es"
 
@@ -252,29 +252,46 @@ func DerniereReception(ctx context.Context, client *elasticsearch.Client, indexA
 	return &date
 }
 
+// metaMoissonComplete est la clé du `_meta` de l'index DPE qui date la
+// dernière moisson intégrale allée à son terme.
+const metaMoissonComplete = "moisson_complete_le"
+
+// MoissonComplete indique si une moisson intégrale a déjà abouti. Tant que ce
+// n'est pas le cas, le mode incrémental est interdit : il repartirait de la
+// date de réception la plus récente déjà indexée, et tout ce qu'une moisson
+// interrompue n'avait pas encore lu serait perdu sans bruit.
+func MoissonComplete(ctx context.Context, client *elasticsearch.Client, indexAlias string) bool {
+	value, err := esx.Meta(ctx, client, indexAlias, metaMoissonComplete)
+	return err == nil && value != nil
+}
+
 // Ingest indexe les diagnostics DPE depuis `sourceURL`, en incrémental par défaut.
 //
 // Le dataset dépasse 15 millions de lignes : le moissonner intégralement prend
 // des heures. On ne reprend donc que ce qui a été reçu depuis la dernière
-// ingestion, avec une marge de recouvrement. `complet` force la moisson
-// totale, découpée par département — nécessaire après un élargissement des
-// champs conservés, les documents déjà indexés n'étant jamais rétro-complétés.
+// ingestion, avec une marge de recouvrement — à condition qu'une moisson
+// intégrale ait déjà abouti (voir MoissonComplete). Sinon, ou si `complet`
+// est demandé (après un élargissement des champs conservés, les documents déjà
+// indexés n'étant jamais rétro-complétés), la moisson est intégrale et
+// découpée par département.
 func Ingest(ctx context.Context, client *elasticsearch.Client, indexAlias, sourceURL string, complet bool) (success, failed int, err error) {
 	var depuis *time.Time
-	if !complet {
+	if !complet && MoissonComplete(ctx, client, indexAlias) {
 		if derniere := DerniereReception(ctx, client, indexAlias); derniere != nil {
 			borne := derniere.AddDate(0, 0, -recouvrementJours)
 			depuis = &borne
 		}
 	}
+	complet = depuis == nil
 	mode := "complet"
-	if depuis != nil {
+	if !complet {
 		mode = depuis.Format(time.DateOnly)
 	}
 	slog.Info("dpe_ingestion_started", "depuis", mode)
 
-	// Une reprise incrémentale ne rapporte que quelques milliers de lignes et
-	// n'a rien à gagner au découpage par département.
+	// Le débit d'une moisson intégrale s'effondre à mesure que le curseur
+	// s'enfonce : on la découpe par département. Une reprise incrémentale ne
+	// rapporte que quelques milliers de lignes et n'a rien à y gagner.
 	tranches := []string{""}
 	if complet {
 		tranches = slices.Clone(Departements)
@@ -301,6 +318,11 @@ func Ingest(ctx context.Context, client *elasticsearch.Client, indexAlias, sourc
 		}
 		if departement != "" {
 			slog.Info("dpe_departement_ingere", "departement", departement, "success", s, "errors", f)
+		}
+	}
+	if complet {
+		if err := esx.SetMeta(ctx, client, indexAlias, metaMoissonComplete, time.Now().UTC().Format(time.RFC3339)); err != nil {
+			return success, failed, fmt.Errorf("dpe: moisson complète non enregistrée : %w", err)
 		}
 	}
 	slog.Info("dpe_ingestion_completed", "success", success, "errors", failed)
@@ -342,7 +364,9 @@ func BuildQuery(params SearchParams) map[string]any {
 func Search(ctx context.Context, client *elasticsearch.Client, index string, params SearchParams, searchAfter []any, size int) (es.Page, error) {
 	return es.Paginate(ctx, client, es.PaginateParams{
 		Index: index, Query: BuildQuery(params),
-		Sort:        []map[string]any{{"date_etablissement": "desc"}, {"_seq_no": "asc"}},
+		// `numero_dpe` est unique et stable : `_seq_no` changerait à chaque
+		// réingestion quotidienne et ferait sauter ou répéter des lignes.
+		Sort:        []map[string]any{{"date_etablissement": "desc"}, {"numero_dpe": "asc"}},
 		SearchAfter: searchAfter, Size: size,
 	})
 }

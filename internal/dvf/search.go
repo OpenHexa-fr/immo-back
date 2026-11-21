@@ -4,7 +4,7 @@ import (
 	"context"
 	"strconv"
 
-	"github.com/elastic/go-elasticsearch/v8"
+	"github.com/elastic/go-elasticsearch/v9"
 
 	"github.com/openhexa-fr/core/es"
 
@@ -84,23 +84,32 @@ func BuildQuery(params SearchParams) map[string]any {
 	return map[string]any{"bool": map[string]any{"filter": filters}}
 }
 
-// BuildSort construit le tri d'une recherche de transactions, avec `_seq_no`
-// comme tie-breaker stable pour `search_after`.
+// tieBreakers départagent les égalités pour `search_after`. `doc_id` (copie
+// de l'`_id`) est unique et stable ; `_seq_no`, qui change à chaque écriture
+// (la jointure DPE réécrit des millions de documents), ne sert plus qu'aux
+// documents indexés avant l'ajout de `doc_id`.
+//
+// shortcut: `_seq_no` peut être retiré une fois DVF réingéré (`ingest --source dvf`).
+var tieBreakers = []map[string]any{{"doc_id": "asc"}, {"_seq_no": "asc"}}
+
+// BuildSort construit le tri d'une recherche de transactions.
 func BuildSort(params SearchParams) []map[string]any {
-	tieBreaker := map[string]any{"_seq_no": "asc"}
+	sorted := func(primary map[string]any) []map[string]any {
+		return append([]map[string]any{primary}, tieBreakers...)
+	}
 	switch {
 	case params.Tri == SortPrix:
-		return []map[string]any{{"valeur_fonciere": "asc"}, tieBreaker}
+		return sorted(map[string]any{"valeur_fonciere": "asc"})
 	case params.Tri == SortSurface:
-		return []map[string]any{{"surface_reelle_bati": "desc"}, tieBreaker}
+		return sorted(map[string]any{"surface_reelle_bati": "desc"})
 	case params.Tri == SortDistance && params.Lat != nil && params.Lon != nil:
-		return []map[string]any{{"_geo_distance": map[string]any{
+		return sorted(map[string]any{"_geo_distance": map[string]any{
 			"location": map[string]any{"lat": *params.Lat, "lon": *params.Lon},
 			"order":    "asc",
 			"unit":     "km",
-		}}, tieBreaker}
+		}})
 	}
-	return []map[string]any{{"date_mutation": "desc"}, tieBreaker}
+	return sorted(map[string]any{"date_mutation": "desc"})
 }
 
 // CarteSourceFields sont les champs strictement nécessaires pour placer une

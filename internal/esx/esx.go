@@ -1,6 +1,6 @@
 // Package esx complète core/es pour les besoins propres au domaine immobilier :
-// recherches arbitraires (agrégations, `collapse`, point-in-time), mises à jour
-// partielles en masse et comptages filtrés.
+// recherches arbitraires (agrégations, `collapse`, point-in-time), comptages
+// filtrés et métadonnées d'index.
 package esx
 
 import (
@@ -9,14 +9,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"iter"
-	"log/slog"
 	"strings"
-	"sync"
+	"time"
 
-	"github.com/elastic/go-elasticsearch/v8"
-	"github.com/elastic/go-elasticsearch/v8/esapi"
-	"github.com/elastic/go-elasticsearch/v8/esutil"
+	"github.com/elastic/go-elasticsearch/v9"
+	"github.com/elastic/go-elasticsearch/v9/esapi"
 
 	"github.com/openhexa-fr/core/es"
 )
@@ -113,7 +110,11 @@ func CountQuery(ctx context.Context, client *elasticsearch.Client, index string,
 
 // OpenPointInTime ouvre un point-in-time sur `index`.
 func OpenPointInTime(ctx context.Context, client *elasticsearch.Client, index, keepAlive string) (string, error) {
-	res, err := client.OpenPointInTime([]string{index}, keepAlive, client.OpenPointInTime.WithContext(ctx))
+	duration, err := time.ParseDuration(keepAlive)
+	if err != nil {
+		return "", fmt.Errorf("esx: keep-alive %q illisible : %w", keepAlive, err)
+	}
+	res, err := client.OpenPointInTime([]string{index}, duration, client.OpenPointInTime.WithContext(ctx))
 	if err != nil {
 		return "", err
 	}
@@ -137,74 +138,68 @@ func ClosePointInTime(ctx context.Context, client *elasticsearch.Client, id stri
 	if err != nil {
 		return
 	}
-	res, err := client.ClosePointInTime(client.ClosePointInTime.WithContext(ctx), client.ClosePointInTime.WithBody(reader))
+	res, err := client.ClosePointInTime(reader, client.ClosePointInTime.WithContext(ctx))
 	if err == nil {
 		res.Body.Close()
 	}
 }
 
-// Update est une mise à jour partielle d'un document existant.
-type Update struct {
-	ID  string
-	Doc map[string]any
+// Meta lit la métadonnée `key` du mapping de `index` (alias accepté), ou nil
+// si elle est absente. Le `_meta` du mapping garde un petit état d'ingestion
+// sans document parasite dans l'index, et survit aux mises à jour de mapping
+// qui ne le mentionnent pas.
+func Meta(ctx context.Context, client *elasticsearch.Client, index, key string) (any, error) {
+	meta, err := allMeta(ctx, client, index)
+	if err != nil {
+		return nil, err
+	}
+	return meta[key], nil
 }
 
-// BulkUpdate applique en masse des mises à jour partielles (`update` + `doc`)
-// sur `index`. Retourne le nombre de succès et d'échecs unitaires ; une erreur
-// n'est retournée que pour un problème qui empêche l'écriture elle-même.
-func BulkUpdate(ctx context.Context, client *elasticsearch.Client, index string, updates iter.Seq[Update]) (success, failed int, err error) {
-	var (
-		mu       sync.Mutex
-		firstErr error
-		example  string
-	)
-	indexer, err := esutil.NewBulkIndexer(esutil.BulkIndexerConfig{
-		Client: client,
-		OnError: func(_ context.Context, e error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if firstErr == nil {
-				firstErr = e
-			}
-		},
-	})
+// SetMeta pose la métadonnée `key` du mapping de `index`, sans toucher aux
+// autres (Elasticsearch remplace le `_meta` en entier à chaque mise à jour).
+func SetMeta(ctx context.Context, client *elasticsearch.Client, index, key string, value any) error {
+	meta, err := allMeta(ctx, client, index)
 	if err != nil {
-		return 0, 0, err
+		return err
 	}
-	onFailure := func(_ context.Context, item esutil.BulkIndexerItem, res esutil.BulkIndexerResponseItem, _ error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if example == "" {
-			example = fmt.Sprintf("%s : %d %s %s", item.DocumentID, res.Status, res.Error.Type, res.Error.Reason)
-		}
+	meta[key] = value
+	reader, err := body(map[string]any{"_meta": meta})
+	if err != nil {
+		return err
 	}
+	res, err := client.Indices.PutMapping([]string{index}, reader, client.Indices.PutMapping.WithContext(ctx))
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	return check(res)
+}
 
-	var addErr error
-	for update := range updates {
-		payload, e := json.Marshal(map[string]any{"doc": update.Doc})
-		if e == nil {
-			e = indexer.Add(ctx, esutil.BulkIndexerItem{
-				Action: "update", Index: index, DocumentID: update.ID,
-				Body: bytes.NewReader(payload), OnFailure: onFailure,
-			})
-		}
-		if e != nil {
-			addErr = e
-			break
-		}
+func allMeta(ctx context.Context, client *elasticsearch.Client, index string) (map[string]any, error) {
+	res, err := client.Indices.GetMapping(client.Indices.GetMapping.WithContext(ctx), client.Indices.GetMapping.WithIndex(index))
+	if err != nil {
+		return nil, err
 	}
-	closeErr := indexer.Close(ctx)
-	stats := indexer.Stats()
-	success, failed = int(stats.NumUpdated), int(stats.NumFailed)
-	if failed > 0 {
-		slog.Warn("elasticsearch_bulk_update_errors", "index", index, "errors", failed, "example", example)
+	defer res.Body.Close()
+	if err := check(res); err != nil {
+		return nil, err
 	}
-	for _, e := range []error{addErr, closeErr, firstErr} {
-		if e != nil {
-			return success, failed, e
+	var response map[string]struct {
+		Mappings struct {
+			Meta map[string]any `json:"_meta"`
+		} `json:"mappings"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&response); err != nil {
+		return nil, err
+	}
+	meta := map[string]any{}
+	for _, concrete := range response { // un alias résout vers un seul index d'écriture
+		for k, v := range concrete.Mappings.Meta {
+			meta[k] = v
 		}
 	}
-	return success, failed, nil
+	return meta, nil
 }
 
 // String rend une valeur JSON décodée (chaîne, json.Number) en chaîne ; ""
@@ -232,4 +227,29 @@ func Float(value any) *float64 {
 		return &v
 	}
 	return nil
+}
+
+// DeleteByQuery supprime les documents de `index` répondant à `query` et
+// retourne leur nombre.
+func DeleteByQuery(ctx context.Context, client *elasticsearch.Client, index string, query map[string]any) (int64, error) {
+	reader, err := body(map[string]any{"query": query})
+	if err != nil {
+		return 0, err
+	}
+	res, err := client.DeleteByQuery([]string{index}, reader,
+		client.DeleteByQuery.WithContext(ctx), client.DeleteByQuery.WithConflicts("proceed"))
+	if err != nil {
+		return 0, err
+	}
+	defer res.Body.Close()
+	if err := check(res); err != nil {
+		return 0, err
+	}
+	var response struct {
+		Deleted int64 `json:"deleted"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&response); err != nil {
+		return 0, err
+	}
+	return response.Deleted, nil
 }

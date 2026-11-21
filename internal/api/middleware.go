@@ -2,10 +2,8 @@ package api
 
 import (
 	"fmt"
-	"log/slog"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/openhexa-fr/immo-back/internal/httpcache"
 )
@@ -15,9 +13,14 @@ import (
 const statusPath = "/api/v1/status"
 
 // L'ETag dérive de la date du dernier calcul des zones, qui ne suit que les
-// ingestions DVF : l'appliquer aux routes DPE servirait des 304 sur des
-// données qui, elles, auraient changé.
+// ingestions DVF : l'appliquer aux réponses tirées de l'index DPE (`/dpe/...`,
+// mais aussi `/dvf/parcelle/{id}/dpe`) servirait des 304 sur des données qui,
+// elles, changent chaque jour.
 const etagPathPrefix = "/api/v1/dvf/"
+
+func usesDataVersion(path string) bool {
+	return strings.HasPrefix(path, etagPathPrefix) && !strings.HasSuffix(path, "/dpe")
+}
 
 func (s *Server) cacheControl() string {
 	return fmt.Sprintf("public, max-age=%d, stale-while-revalidate=%d",
@@ -70,7 +73,7 @@ func (s *Server) cacheHeaders(next http.Handler) http.Handler {
 		}
 
 		headers := map[string]string{"Cache-Control": s.cacheControl()}
-		if strings.HasPrefix(r.URL.Path, etagPathPrefix) && s.Version != nil {
+		if usesDataVersion(r.URL.Path) && s.Version != nil {
 			if version := s.Version.Get(r.Context()); version != nil {
 				etag := httpcache.BuildETag(*version, r.URL.Path, r.URL.RawQuery)
 				headers["ETag"] = etag
@@ -83,62 +86,5 @@ func (s *Server) cacheHeaders(next http.Handler) http.Handler {
 			}
 		}
 		next.ServeHTTP(&headerWriter{ResponseWriter: w, onOK: headers}, r)
-	})
-}
-
-// cors : API publique en lecture seule (données ouvertes, pas de cookies ni de
-// session) : CORS permissif, nécessaire puisque le frontend est servi sur une
-// origine distincte (origines `*`, méthode GET, en-têtes quelconques).
-func cors(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Origin") == "" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-
-		requestedMethod := r.Header.Get("Access-Control-Request-Method")
-		if r.Method == http.MethodOptions && requestedMethod != "" {
-			if requestedMethod != http.MethodGet {
-				http.Error(w, "Disallowed CORS method", http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Access-Control-Allow-Methods", "GET")
-			w.Header().Set("Access-Control-Max-Age", "600")
-			if headers := r.Header.Get("Access-Control-Request-Headers"); headers != "" {
-				w.Header().Set("Access-Control-Allow-Headers", headers)
-			}
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("OK"))
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
-}
-
-func (s *statusRecorder) WriteHeader(code int) {
-	s.status = code
-	s.ResponseWriter.WriteHeader(code)
-}
-
-// accessLog journalise chaque requête (méthode, chemin, statut, durée).
-func accessLog(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(recorder, r)
-		slog.Info("http_request",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"status", recorder.status,
-			"duration_ms", time.Since(start).Milliseconds(),
-			"query", r.URL.RawQuery,
-		)
 	})
 }

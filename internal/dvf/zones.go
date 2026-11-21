@@ -20,7 +20,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/elastic/go-elasticsearch/v8"
+	"github.com/elastic/go-elasticsearch/v9"
 
 	"github.com/openhexa-fr/core/es"
 
@@ -65,10 +65,10 @@ const (
 	prixM2Max = 50_000
 )
 
-// Categories sont les deux marchés agrégés séparément. Le critère reproduit
-// exactement celui de PrixM2 : le prix au m² se base sur la surface bâtie dès
-// qu'elle est non nulle, sinon sur celle du terrain. Toute évolution de cette
-// règle doit être répercutée ici.
+// Categories sont les deux marchés agrégés séparément. Le critère suit
+// PrixM2Mutation : le prix au m² est porté par une ligne bâtie dès que la
+// mutation compte du bâti, sinon par une ligne de terrain. Toute évolution de
+// cette règle doit être répercutée ici.
 var Categories = []string{"bati", "terrain"}
 
 var filtreBati = map[string]any{"range": map[string]any{"surface_reelle_bati": map[string]any{"gt": 0}}}
@@ -100,12 +100,44 @@ func aggsDPE() map[string]any {
 	}
 }
 
-// zonesQuery retient les mutations dont le prix au m² est calculable *et* plausible.
-func zonesQuery() map[string]any {
-	return map[string]any{"bool": map[string]any{"filter": []any{
+// fenetreCarteAnnees est le nombre de millésimes que résume la carte. L'index
+// garde tout l'historique (voir millesimes.go) : sans fenêtre, la médiane
+// d'une zone mélangerait des prix d'il y a dix ans et d'aujourd'hui. Les
+// séries annuelles, elles, couvrent tout l'historique.
+const fenetreCarteAnnees = 5
+
+// debutFenetreCarte retourne le 1er janvier du plus ancien des
+// `fenetreCarteAnnees` derniers millésimes présents dans l'index ("" si vide).
+func debutFenetreCarte(ctx context.Context, client *elasticsearch.Client, dvfIndex string) (string, error) {
+	var response struct {
+		Aggregations struct {
+			DerniereVente struct {
+				Value *float64 `json:"value"`
+			} `json:"derniere_vente"`
+		} `json:"aggregations"`
+	}
+	err := esx.Search(ctx, client, dvfIndex, map[string]any{
+		"size": 0,
+		"aggs": map[string]any{"derniere_vente": map[string]any{"max": map[string]any{"field": "date_mutation"}}},
+	}, &response)
+	if err != nil || response.Aggregations.DerniereVente.Value == nil {
+		return "", err
+	}
+	derniere := time.UnixMilli(int64(*response.Aggregations.DerniereVente.Value)).UTC().Year()
+	return fmt.Sprintf("%d-01-01", derniere-fenetreCarteAnnees+1), nil
+}
+
+// zonesQuery retient les mutations dont le prix au m² est calculable *et*
+// plausible, à partir de `depuis` s'il est renseigné.
+func zonesQuery(depuis string) map[string]any {
+	filters := []any{
 		map[string]any{"exists": map[string]any{"field": "prix_m2"}},
 		map[string]any{"range": map[string]any{"prix_m2": map[string]any{"gte": prixM2Min, "lte": prixM2Max}}},
-	}}}
+	}
+	if depuis != "" {
+		filters = append(filters, map[string]any{"range": map[string]any{"date_mutation": map[string]any{"gte": depuis}}})
+	}
+	return map[string]any{"bool": map[string]any{"filter": filters}}
 }
 
 type percentileBucket struct {
@@ -134,7 +166,7 @@ type compositeBucket struct {
 // par `errp`.
 func compositeBuckets(
 	ctx context.Context, client *elasticsearch.Client, index string,
-	sources []any, aggs map[string]any, errp *error,
+	query map[string]any, sources []any, aggs map[string]any, errp *error,
 ) func(yield func(compositeBucket) bool) {
 	return func(yield func(compositeBucket) bool) {
 		var after map[string]any
@@ -152,7 +184,7 @@ func compositeBuckets(
 				} `json:"aggregations"`
 			}
 			err := esx.Search(ctx, client, index, map[string]any{
-				"query": zonesQuery(),
+				"query": query,
 				"size":  0,
 				"aggs":  map[string]any{"zones": map[string]any{"composite": composite, "aggs": aggs}},
 			}, &response)
@@ -225,9 +257,10 @@ func parentOf(bucket compositeBucket) any {
 	return nil
 }
 
-// zoneDocuments produit les documents d'agrégat « tous millésimes confondus » d'un niveau.
+// zoneDocuments produit les documents d'agrégat d'un niveau, sur les
+// millésimes de la fenêtre de la carte (à partir de `depuis`).
 func zoneDocuments(
-	ctx context.Context, client *elasticsearch.Client, dvfIndex, niveau, calculeLe string, errp *error,
+	ctx context.Context, client *elasticsearch.Client, dvfIndex, niveau, calculeLe, depuis string, errp *error,
 ) func(yield func(es.Document) bool) {
 	return func(yield func(es.Document) bool) {
 		lvl := levels[niveau]
@@ -238,7 +271,7 @@ func zoneDocuments(
 			// INSEE en est une) : on le lit sur un document du bucket.
 			aggs["label"] = map[string]any{"top_hits": map[string]any{"size": 1, "_source": []string{lvl.labelField}}}
 		}
-		for bucket := range compositeBuckets(ctx, client, dvfIndex, levelSources(lvl), aggs, errp) {
+		for bucket := range compositeBuckets(ctx, client, dvfIndex, zonesQuery(depuis), levelSources(lvl), aggs, errp) {
 			prix, hasMedian := prixParCategorie(bucket)
 			var partPassoire *float64
 			if bucket.DPE.DocCount > 0 {
@@ -288,7 +321,7 @@ func serieDocuments(
 		if lvl.labelField != "" {
 			aggs["label"] = map[string]any{"top_hits": map[string]any{"size": 1, "_source": []string{lvl.labelField}}}
 		}
-		for bucket := range compositeBuckets(ctx, client, dvfIndex, sources, aggs, errp) {
+		for bucket := range compositeBuckets(ctx, client, dvfIndex, zonesQuery(""), sources, aggs, errp) {
 			prix, hasMedian := prixParCategorie(bucket)
 			if !hasMedian {
 				continue
@@ -336,6 +369,11 @@ func CalculeLe(now time.Time) string {
 // ne dépend pas du nombre de zones (des centaines de milliers de sections).
 func ComputeZones(ctx context.Context, client *elasticsearch.Client, dvfIndex, zonesAlias string) (success, failed int, err error) {
 	calculeLe := CalculeLe(time.Now())
+	depuis, err := debutFenetreCarte(ctx, client, dvfIndex)
+	if err != nil {
+		return 0, 0, fmt.Errorf("dvf: fenêtre de la carte : %w", err)
+	}
+	slog.Info("dvf_zones_window", "depuis", depuis)
 	run := func(kind, niveau string, documents func(errp *error) func(func(es.Document) bool)) error {
 		var iterErr error
 		s, f, err := es.BulkIndex(ctx, client, zonesAlias, documents(&iterErr))
@@ -353,7 +391,7 @@ func ComputeZones(ctx context.Context, client *elasticsearch.Client, dvfIndex, z
 
 	for _, niveau := range Niveaux {
 		if err := run("zones", niveau, func(errp *error) func(func(es.Document) bool) {
-			return zoneDocuments(ctx, client, dvfIndex, niveau, calculeLe, errp)
+			return zoneDocuments(ctx, client, dvfIndex, niveau, calculeLe, depuis, errp)
 		}); err != nil {
 			return success, failed, err
 		}

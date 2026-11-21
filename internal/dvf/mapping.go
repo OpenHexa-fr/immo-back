@@ -9,7 +9,10 @@ import "github.com/openhexa-fr/core/es"
 func Mapping() map[string]any {
 	return map[string]any{
 		"properties": map[string]any{
-			"id_mutation":               es.Keyword(),
+			"id_mutation": es.Keyword(),
+			// Copie de l'`_id`, triable : départage unique et stable pour
+			// `search_after` (l'`_id` lui-même ne l'est pas).
+			"doc_id":                    es.Keyword(),
 			"date_mutation":             es.Date(),
 			"valeur_fonciere":           es.Float(),
 			"surface_reelle_bati":       es.Integer(),
