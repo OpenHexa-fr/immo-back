@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/openhexa-fr/core/estest"
+	"github.com/openhexa-fr/core/httpx"
+	"github.com/openhexa-fr/core/pagination"
 
 	"github.com/openhexa-fr/immo-back/internal/httpcache"
 )
@@ -79,10 +81,24 @@ func TestMatchingETagReturns304WithoutQueryingElasticsearch(t *testing.T) {
 func TestDPEResponsesCarryNoETag(t *testing.T) {
 	server, _ := newServer(t, ptr("2026-08-17T18:00:00Z"), nil)
 
-	response := get(server.Handler(), "/api/v1/dpe/search")
+	// L'historique DPE d'une parcelle est servi sous /dvf/ mais lit l'index DPE,
+	// mis à jour chaque jour : la version des données DVF ne le décrit pas.
+	for _, path := range []string{"/api/v1/dpe/search", "/api/v1/dvf/parcelle/59350000AB0001/dpe"} {
+		response := get(server.Handler(), path)
 
-	if response.Header().Get("ETag") != "" || response.Header().Get("Cache-Control") != cacheControl {
-		t.Errorf("en-têtes=%v corps=%s", response.Header(), response.Body)
+		if response.Header().Get("ETag") != "" || response.Header().Get("Cache-Control") != cacheControl {
+			t.Errorf("%s : en-têtes=%v corps=%s", path, response.Header(), response.Body)
+		}
+	}
+}
+
+func TestSearchRejectsNonFiniteCoordinatesAndNonPositiveRadius(t *testing.T) {
+	server, _ := newServer(t, nil, nil)
+
+	for _, query := range []string{"lat=NaN&lon=2", "lat=48&lon=Inf", "lat=48&lon=2&radius_km=0", "lat=48&lon=2&radius_km=-5"} {
+		if response := get(server.Handler(), "/api/v1/dvf/search?"+query); response.Code != http.StatusUnprocessableEntity {
+			t.Errorf("%s : statut=%d, attendu 422", query, response.Code)
+		}
 	}
 }
 
@@ -131,7 +147,7 @@ func TestSearchValidatesParametersLikeFastAPI(t *testing.T) {
 	response := get(server.Handler(), "/api/v1/dvf/search?surface_min=80.5&size=5000&champs=tout")
 
 	var body struct {
-		Detail []validationError `json:"detail"`
+		Detail []httpx.ValidationError `json:"detail"`
 	}
 	_ = json.Unmarshal(response.Body.Bytes(), &body)
 	if response.Code != http.StatusUnprocessableEntity || len(body.Detail) != 3 {
@@ -321,5 +337,17 @@ func TestCORSPreflight(t *testing.T) {
 
 	if response.Code != 200 || response.Header().Get("Access-Control-Allow-Origin") != "*" {
 		t.Errorf("statut=%d en-têtes=%v", response.Code, response.Header())
+	}
+}
+
+func TestDPESearchFollowsTheOpaqueCursor(t *testing.T) {
+	server, recorder := newServer(t, nil, nil)
+	cursor, _ := pagination.EncodeCursor([]any{1714521600000, "2394E0123456X"})
+
+	get(server.Handler(), "/api/v1/dpe/search?cursor="+cursor)
+
+	searches := recorder.Find("POST", "/openhexa-immo-dpe/_search")
+	if len(searches) != 1 || !strings.Contains(string(searches[0].Body), `"search_after":[1714521600000,"2394E0123456X"]`) {
+		t.Errorf("le curseur renvoyé en next_cursor doit être accepté : %+v", recorder.Requests())
 	}
 }

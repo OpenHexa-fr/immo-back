@@ -44,8 +44,12 @@ func NewDataVersion(ttl time.Duration, fetch Fetcher) *DataVersion {
 	return &DataVersion{ttl: ttl, fetch: fetch, now: time.Now}
 }
 
-// Get retourne la version des données, ou nil si elle est indisponible. Une
-// lecture en échec n'est pas mise en cache : elle désactive l'ETag, sans plus.
+// Get retourne la version des données, ou nil si elle est indisponible.
+//
+// Une lecture en échec est mise en cache comme une autre : elle désactive
+// l'ETag pendant `ttl`, sans plus. La relancer à chaque requête ferait, quand
+// Elasticsearch est lent ou en panne, attendre toutes les requêtes DVF en file
+// derrière le verrou, chacune pour un nouvel appel voué à l'échec.
 func (d *DataVersion) Get(ctx context.Context) *string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -55,7 +59,7 @@ func (d *DataVersion) Get(ctx context.Context) *string {
 	}
 	value, err := d.fetch(ctx)
 	if err != nil {
-		return nil
+		value = nil
 	}
 	d.value, d.fetchedAt, d.fetched = value, now, true
 	return value

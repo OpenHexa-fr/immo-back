@@ -18,7 +18,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/elastic/go-elasticsearch/v8"
+	"github.com/elastic/go-elasticsearch/v9"
 
 	"github.com/openhexa-fr/immo-back/internal/config"
 	"github.com/openhexa-fr/immo-back/internal/dpe"
@@ -75,8 +75,12 @@ func NewRunner(client *elasticsearch.Client, settings config.Settings) Runner {
 	return func(ctx context.Context, source string) (int, int, error) {
 		switch source {
 		case "dvf":
-			s, f := dvf.IngestYears(ctx, client, settings.Alias("dvf"), settings.DVFDataURLs())
-			return s, f, nil
+			// Le job réingère toujours, millésimes archivés compris : c'est l'outil
+			// de reprise après un changement de calcul.
+			sources := dvf.Sources{
+				IndexURL: settings.DVFIndexURL, DataURL: settings.DVFDataURL, ArchiveDir: settings.DVFArchiveDir,
+			}
+			return dvf.IngestYears(ctx, client, settings.Alias("dvf"), sources, true)
 		case "dpe":
 			return dpe.Ingest(ctx, client, settings.Alias("dpe"), settings.DPEDataURL, false)
 		case SourceDPEComplet:

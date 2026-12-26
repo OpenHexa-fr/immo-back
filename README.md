@@ -5,7 +5,7 @@ API du domaine immobilier de l'écosystème OpenHexa, en Go (réécriture de l'A
 Ingestion et exposition de deux sources de données publiques :
 
 - **DVF** (Données de Valeurs Foncières) : un fichier national `full.csv.gz` par
-  millésime sur `files.data.gouv.fr` (`DVF_YEAR_START` à `DVF_YEAR_END`). Le
+  millésime sur `files.data.gouv.fr`, millésimes lus dans l'index de la source. Le
   fichier est lu **en flux** (téléchargement, décompression, parsing et
   indexation avancent ensemble) : la mémoire ne dépend pas de sa taille.
 - **DPE** (Diagnostic de Performance Énergétique) : API data-fair de l'ADEME,
@@ -50,7 +50,7 @@ explicites inclus) : la réécriture est transparente pour `immo-front`.
 | `GET /api/v1/dvf/prix-carte` | choroplèthe : `niveau`, `code_departement`/`code_commune`, `categorie` |
 | `GET /api/v1/dvf/prix-serie` | série annuelle d'une zone |
 | `GET /api/v1/dvf/zone` | agrégat global d'une zone |
-| `GET /api/v1/dpe/search` | `commune`, `code_postal`, `etiquette_dpe`*, `search_after`*, `size` |
+| `GET /api/v1/dpe/search` | `commune`, `code_postal`, `etiquette_dpe`*, `cursor` ou `search_after`*, `size` |
 | `GET /api/v1/status` | `{"dvf": bool, "dpe": bool}` |
 
 \* paramètre répétable.
@@ -88,11 +88,11 @@ Variables d'environnement (voir `.env.example`, chargé automatiquement s'il exi
 | `ES_URL` | — (obligatoire) |
 | `ES_API_KEY` ou `ES_USER` + `ES_PASSWORD` | — |
 | `ES_INDEX_PREFIX` | `openhexa` (NAS : `openhexa-immo`) |
-| `ELASTIC_CLIENT_APIVERSIONING` | à `true` face à un Elasticsearch 9.x |
 | `PORT` | `8000` |
 | `INGESTION_MODE` | `in_process` (ou `job`) |
-| `DVF_YEAR_START` / `DVF_YEAR_END` | `2021` / `2025` |
-| `DVF_DATA_URL` | vide (sinon : une seule URL, ignore les millésimes) |
+| `DVF_INDEX_URL` | `https://files.data.gouv.fr/geo-dvf/latest/csv/` (millésimes publiés) |
+| `DVF_ARCHIVE_DIR` | vide (pas d'archive) ; NAS : `/archives/dvf` |
+| `DVF_DATA_URL` | vide (développement : une seule URL, à la place des millésimes) |
 | `DPE_DATA_URL` | dataset ADEME DPE logements existants |
 | `DVF_POLLING_INTERVAL_SECONDS` | `604800` (7 jours) |
 | `DPE_POLLING_INTERVAL_SECONDS` | `86400` |
@@ -103,10 +103,52 @@ Variables d'environnement (voir `.env.example`, chargé automatiquement s'il exi
 
 **`in_process`** (défaut) : le serveur ingère en tâche de fond.
 
-- Cycle DVF (tous les 7 jours) : millésimes, puis jointure DPE, puis zones.
-- Cycle DPE (quotidien, incrémental depuis la dernière réception moins 7 jours).
-- Au démarrage, un index déjà peuplé saute le premier passage, et les zones
-  manquantes sont recalculées.
+- Cycle DVF (tous les 7 jours) : millésimes **modifiés**, puis jointure DPE,
+  puis zones. Un fichier dont le `Last-Modified` n'a pas bougé depuis sa
+  dernière ingestion réussie est sauté (DVF n'est republié que deux fois par
+  an) ; la version ingérée est notée dans le `_meta` du mapping de l'index DVF.
+- Cycle DPE (quotidien, incrémental depuis la dernière réception moins 7 jours),
+  **seulement après une moisson intégrale aboutie**, notée dans le `_meta` de
+  l'index DPE (`moisson_complete_le`). Sans elle, la moisson est intégrale et
+  découpée par département, et relancée dès le démarrage : une moisson
+  interrompue ne laisse jamais de trou silencieux.
+- Au démarrage, le cycle DVF est sauté si le dernier est allé à son terme il y
+  a moins d'un intervalle ; un cycle ancien ou interrompu est relancé.
+
+### Historique : rien n'est perdu
+
+L'État ne publie que les cinq derniers millésimes DVF ; OpenHexa garde tout.
+
+- Les millésimes publiés sont lus dans l'index de la source à chaque cycle :
+  une nouvelle année est ingérée sans changer la configuration.
+- Un millésime retiré par l'État **reste dans Elasticsearch** et n'est plus
+  redemandé (`dvf_year_kept` dans les logs).
+- Chaque fichier téléchargé est copié dans `DVF_ARCHIVE_DIR/<année>.csv.gz`
+  (environ 100 Mo par an). `immo-back ingest --source dvf` réingère aussi les
+  années archivées : un changement de calcul s'applique à tout l'historique.
+- Quand l'État republie un millésime encore en ligne, les lignes qu'il a
+  retirées ou corrigées sont supprimées de l'index (champ `ingere_le`), sauf si
+  le nouveau fichier compte moins de 90 % des lignes de la version précédente :
+  il est alors jugé tronqué.
+- La carte résume les **5 derniers millésimes** présents dans l'index ; les
+  séries d'évolution couvrent tout l'historique.
+
+Les DPE ne sont jamais supprimés : l'index garde tout ce que l'ADEME a publié
+depuis juillet 2021, même un diagnostic retiré depuis du dataset.
+
+### Prix au m²
+
+DVF répète la valeur foncière totale d'une vente sur chacune de ses lignes. Le
+prix au m² est donc calculé **par vente** (`id_mutation`) : valeur ÷ somme des
+surfaces bâties des locaux distincts, à défaut ÷ somme des terrains distincts.
+Il n'est porté que par une ligne de la vente (une ligne bâtie si la vente en
+compte), ce qui fait compter chaque vente une seule fois dans les zones.
+
+### Jointure DPE
+
+Seules les ventes de maisons et d'appartements reçoivent une étiquette. Les
+appartements d'un immeuble partageant l'identifiant BAN de l'adresse, un
+appartement n'est rapproché que des DPE dont la surface est à ±10 % de la sienne.
 
 **`job`** : le serveur n'ingère rien ; un ordonnanceur lance
 
@@ -116,7 +158,9 @@ immo-back ingest --source dvf --source zones        # ordre respecté tel quel
 immo-back ingest --source dpe-complet               # moisson DPE intégrale, par département
 ```
 
-Code de retour 0 si tout a abouti, 1 sinon.
+Code de retour 0 si tout a abouti (tous les millésimes compris), 1 sinon. La
+source `dvf` du job réingère toujours, même un fichier inchangé : c'est l'outil
+de reprise après un changement du calcul (prix au m², `doc_id`, jointure).
 
 Sur un index DPE vide, la première ingestion moissonne tout le dataset (plus
 de 15 millions de lignes, plusieurs heures) ; les suivantes sont incrémentales.

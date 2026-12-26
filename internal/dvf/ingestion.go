@@ -1,6 +1,7 @@
 package dvf
 
-// Ingestion des fichiers DVF nationaux dans Elasticsearch.
+// Lecture et indexation des fichiers DVF nationaux (voir millesimes.go pour
+// leur téléchargement, leur archivage et leur conservation).
 //
 // Source réelle : `https://files.data.gouv.fr/geo-dvf/latest/csv/<annee>/full.csv.gz`
 // (fichier national unique, compressé gzip, ~100 Mo par millésime). Le fichier
@@ -33,12 +34,10 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
-	"github.com/elastic/go-elasticsearch/v8"
+	"github.com/elastic/go-elasticsearch/v9"
 
 	"github.com/openhexa-fr/core/es"
 )
@@ -61,10 +60,6 @@ var dvfColumns = []string{
 // associée sur 3 + lettres de section sur 2), le numéro de parcelle (4 derniers
 // caractères) en étant exclu.
 const sectionPrefixLength = 10
-
-// Le téléchargement et le parsing d'un millésime prennent quelques minutes ;
-// au-delà, la source est considérée comme bloquée.
-const downloadTimeout = 30 * time.Minute
 
 // Row est une ligne du CSV DVF, valeurs vides rendues en nil.
 type Row struct {
@@ -255,23 +250,91 @@ func decompress(source io.Reader) (io.Reader, error) {
 	return buffered, nil
 }
 
-// PrixM2 retourne le prix au m² : surface bâtie si disponible, sinon surface
-// du terrain (ventes de terrains nus). nil sans valeur ni surface exploitable.
-func PrixM2(valeur float64, surfaceBati, surfaceTerrain *int64) *float64 {
-	if valeur == 0 {
-		return nil
+// PrixM2Mutation calcule le prix au m² d'une mutation à partir de toutes ses
+// lignes, et retourne l'indice de la ligne qui doit le porter (-1 sans prix).
+//
+// DVF répète la valeur foncière *totale* de la mutation sur chacune de ses
+// lignes (un local, une parcelle, une nature de culture par ligne) : diviser
+// cette valeur par la surface d'une seule ligne gonfle le prix (immeuble
+// vendu en bloc) ou fabrique de faux terrains (parcelle annexe d'une maison).
+//
+//   - Surface bâtie : somme des locaux distincts. Un même local est répété sur
+//     une ligne par nature de culture de sa parcelle : il n'est compté qu'une fois.
+//   - À défaut de bâti : somme des terrains distincts (parcelle, surface).
+//
+// La ligne porteuse est la première ligne bâtie (ou la première ligne de
+// terrain) : le calcul des zones classe « bâti » les documents dont
+// `surface_reelle_bati` > 0, et doit ainsi voir chaque mutation une seule
+// fois, dans le bon marché.
+func PrixM2Mutation(rows []Row) (*float64, int) {
+	if len(rows) == 0 || rows[0].ValeurFonciere == 0 {
+		return nil, -1
 	}
-	var surface int64
-	switch {
-	case surfaceBati != nil && *surfaceBati != 0:
-		surface = *surfaceBati
-	case surfaceTerrain != nil && *surfaceTerrain != 0:
-		surface = *surfaceTerrain
-	default:
-		return nil
+	sum := func(surface func(Row) *int64, key func(Row) string) (int64, int) {
+		var total int64
+		first := -1
+		seen := map[string]bool{}
+		for i, row := range rows {
+			value := surface(row)
+			if value == nil || *value <= 0 {
+				continue
+			}
+			if first < 0 {
+				first = i
+			}
+			if k := key(row); !seen[k] {
+				seen[k] = true
+				total += *value
+			}
+		}
+		return total, first
 	}
-	prix := round(valeur/float64(surface), 2)
-	return &prix
+	total, porteuse := sum(func(r Row) *int64 { return r.SurfaceReelleBati }, func(r Row) string {
+		return fmt.Sprint(deref(r.IDParcelle), "|", deref(r.CodeTypeLocal), "|", deref(r.Lot1Numero), "|", *r.SurfaceReelleBati)
+	})
+	if total == 0 {
+		total, porteuse = sum(func(r Row) *int64 { return r.SurfaceTerrain }, func(r Row) string {
+			return fmt.Sprint(deref(r.IDParcelle), "|", *r.SurfaceTerrain)
+		})
+	}
+	if total == 0 {
+		return nil, -1
+	}
+	prix := round(rows[0].ValeurFonciere/float64(total), 2)
+	return &prix, porteuse
+}
+
+// MutationDocuments regroupe les lignes d'une même mutation et produit leurs
+// documents, le prix au m² n'étant porté que par une ligne (voir
+// PrixM2Mutation). Les lignes d'une mutation sont contiguës dans le fichier
+// national (vérifié sur le millésime 2024 : aucune mutation dispersée).
+func MutationDocuments(rows func(yield func(Row) bool)) func(yield func(es.Document) bool) {
+	return func(yield func(es.Document) bool) {
+		var group []Row
+		flush := func() bool {
+			prix, porteuse := PrixM2Mutation(group)
+			for i, row := range group {
+				document := Document(row)
+				if i == porteuse {
+					document["prix_m2"] = prix
+				}
+				if !yield(document) {
+					return false
+				}
+			}
+			group = group[:0]
+			return true
+		}
+		for row := range rows {
+			if len(group) > 0 && group[0].IDMutation != row.IDMutation && !flush() {
+				return
+			}
+			group = append(group, row)
+		}
+		if len(group) > 0 {
+			flush()
+		}
+	}
 }
 
 func round(value float64, decimals int) float64 {
@@ -323,7 +386,8 @@ func IdentifiantBAN(codeCommune, codeVoie *string, numero *int64, suffixe *strin
 	return &identifiant
 }
 
-// Document convertit une ligne en document indexable.
+// Document convertit une ligne en document indexable, sans prix au m² (voir
+// MutationDocuments).
 func Document(row Row) es.Document {
 	var location any
 	if row.Latitude != nil && row.Longitude != nil {
@@ -337,11 +401,14 @@ func Document(row Row) es.Document {
 		}
 		codeSection = &section
 	}
+	id := es.MakeDocumentID(
+		row.IDMutation, deref(row.NumeroDisposition), deref(row.IDParcelle),
+		deref(row.CodeTypeLocal), deref(row.Lot1Numero), row.Occurrence,
+	)
 	return es.Document{
-		"_id": es.MakeDocumentID(
-			row.IDMutation, deref(row.NumeroDisposition), deref(row.IDParcelle),
-			deref(row.CodeTypeLocal), deref(row.Lot1Numero), row.Occurrence,
-		),
+		"_id": id,
+		// Copie triable de l'`_id` : départage stable pour `search_after`.
+		"doc_id":                    id,
 		"id_mutation":               row.IDMutation,
 		"date_mutation":             row.DateMutation,
 		"valeur_fonciere":           row.ValeurFonciere,
@@ -357,35 +424,21 @@ func Document(row Row) es.Document {
 		"id_parcelle":               row.IDParcelle,
 		"adresse":                   Adresse(row.AdresseNumero, row.AdresseSuffixe, row.AdresseNomVoie),
 		"identifiant_ban":           IdentifiantBAN(row.CodeCommune, row.AdresseCodeVoie, row.AdresseNumero, row.AdresseSuffixe),
-		"prix_m2":                   PrixM2(row.ValeurFonciere, row.SurfaceReelleBati, row.SurfaceTerrain),
-		"location":                  location,
+		// Posé par MutationDocuments sur une seule ligne de la mutation.
+		"prix_m2":  nil,
+		"location": location,
 	}
 }
 
-// Ingest télécharge, parse et indexe les transactions d'un millésime DVF.
-func Ingest(ctx context.Context, client *elasticsearch.Client, indexAlias, sourceURL string) (success, failed int, err error) {
-	ctx, cancel := context.WithTimeout(ctx, downloadTimeout)
-	defer cancel()
-
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
-	if err != nil {
-		return 0, 0, err
-	}
-	// files.data.gouv.fr redirige (302) vers un bucket S3 : le client HTTP de
-	// Go suit les redirections par défaut.
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return 0, 0, fmt.Errorf("dvf: %s a répondu %d", sourceURL, response.StatusCode)
-	}
-
+// Ingest parse et indexe un fichier DVF (brut ou gzip), lu en flux. Chaque
+// document porte `ingere_le`, qui permet de retrouver ensuite les lignes
+// qu'une republication du millésime a retirées (voir removeStaleYear).
+func Ingest(ctx context.Context, client *elasticsearch.Client, indexAlias string, source io.Reader, ingereLe string) (success, failed int, err error) {
 	var parseErr error
 	documents := func(yield func(es.Document) bool) {
-		for row := range ParseRows(response.Body, &parseErr) {
-			if !yield(Document(row)) {
+		for document := range MutationDocuments(ParseRows(source, &parseErr)) {
+			document["ingere_le"] = ingereLe
+			if !yield(document) {
 				return
 			}
 		}
@@ -394,31 +447,5 @@ func Ingest(ctx context.Context, client *elasticsearch.Client, indexAlias, sourc
 	if err == nil {
 		err = parseErr
 	}
-	if err != nil {
-		return success, failed, err
-	}
-	slog.Info("dvf_ingestion_completed", "source_url", sourceURL, "success", success, "errors", failed)
-	return success, failed, nil
-}
-
-// IngestYears ingère séquentiellement plusieurs millésimes DVF (un par URL).
-//
-// L'échec d'un millésime (fichier pas encore publié, incident réseau
-// ponctuel) n'interrompt pas les autres : chaque téléchargement pouvant
-// dépasser une centaine de Mo, une erreur transitoire sur l'un d'eux ne doit
-// pas priver les autres millésimes, déjà disponibles, de mise à jour.
-func IngestYears(ctx context.Context, client *elasticsearch.Client, indexAlias string, sourceURLs []string) (success, failed int) {
-	for _, sourceURL := range sourceURLs {
-		s, f, err := Ingest(ctx, client, indexAlias, sourceURL)
-		if err != nil {
-			slog.Error("dvf_year_ingestion_failed", "source_url", sourceURL, "error", err.Error())
-			if ctx.Err() != nil {
-				break
-			}
-			continue
-		}
-		success += s
-		failed += f
-	}
-	return success, failed
+	return success, failed, err
 }

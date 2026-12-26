@@ -39,6 +39,9 @@ func (s *Server) dvfSearch(w http.ResponseWriter, r *http.Request) {
 		Tri:               dvf.Sort(r.URL.Query().Get("tri")),
 	}
 	if radius := q.float("radius_km"); radius != nil {
+		if *radius <= 0 {
+			q.fail("radius_km", "Input should be greater than 0", "greater_than")
+		}
 		params.RadiusKm = *radius
 	}
 	champs := q.literal("champs", "complet", "complet", "carte")
@@ -327,11 +330,21 @@ func (s *Server) dpeSearch(w http.ResponseWriter, r *http.Request) {
 		writeDetail(w, r, http.StatusUnprocessableEntity, q.problems)
 		return
 	}
-	// `search_after` se répète : les valeurs restent des chaînes, qu'Elasticsearch
-	// coerce vers le type du champ de tri.
+	// `cursor` est le curseur opaque renvoyé en `next_cursor`. `search_after`
+	// (répétable, valeurs brutes en chaînes, qu'Elasticsearch coerce vers le
+	// type du champ de tri) reste accepté pour les clients existants.
 	var searchAfter []any
-	for _, value := range r.URL.Query()["search_after"] {
-		searchAfter = append(searchAfter, value)
+	if cursor := r.URL.Query().Get("cursor"); cursor != "" {
+		values, err := pagination.DecodeCursor(cursor)
+		if err != nil {
+			writeDetail(w, r, http.StatusBadRequest, err.Error())
+			return
+		}
+		searchAfter = values
+	} else {
+		for _, value := range r.URL.Query()["search_after"] {
+			searchAfter = append(searchAfter, value)
+		}
 	}
 
 	c, cancel := ctx(r)

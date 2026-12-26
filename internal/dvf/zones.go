@@ -20,7 +20,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/elastic/go-elasticsearch/v8"
+	"github.com/elastic/go-elasticsearch/v9"
 
 	"github.com/openhexa-fr/core/es"
 
@@ -46,8 +46,7 @@ var levels = map[string]level{
 	"section":     {codeField: "code_section", parentField: "code_commune"},
 }
 
-// Niveaux est l'ordre de calcul des zones ; le dernier, de loin le plus long,
-// sert de témoin d'un calcul allé à son terme (voir ZonesAreComputed).
+// Niveaux est l'ordre de calcul des zones, du plus rapide au plus long.
 var Niveaux = []string{"departement", "commune", "section"}
 
 // NiveauxSerie sont les niveaux dotés d'une série annuelle. Les sections en
@@ -65,10 +64,10 @@ const (
 	prixM2Max = 50_000
 )
 
-// Categories sont les deux marchés agrégés séparément. Le critère reproduit
-// exactement celui de PrixM2 : le prix au m² se base sur la surface bâtie dès
-// qu'elle est non nulle, sinon sur celle du terrain. Toute évolution de cette
-// règle doit être répercutée ici.
+// Categories sont les deux marchés agrégés séparément. Le critère suit
+// PrixM2Mutation : le prix au m² est porté par une ligne bâtie dès que la
+// mutation compte du bâti, sinon par une ligne de terrain. Toute évolution de
+// cette règle doit être répercutée ici.
 var Categories = []string{"bati", "terrain"}
 
 var filtreBati = map[string]any{"range": map[string]any{"surface_reelle_bati": map[string]any{"gt": 0}}}
@@ -100,12 +99,44 @@ func aggsDPE() map[string]any {
 	}
 }
 
-// zonesQuery retient les mutations dont le prix au m² est calculable *et* plausible.
-func zonesQuery() map[string]any {
-	return map[string]any{"bool": map[string]any{"filter": []any{
+// fenetreCarteAnnees est le nombre de millésimes que résume la carte. L'index
+// garde tout l'historique (voir millesimes.go) : sans fenêtre, la médiane
+// d'une zone mélangerait des prix d'il y a dix ans et d'aujourd'hui. Les
+// séries annuelles, elles, couvrent tout l'historique.
+const fenetreCarteAnnees = 5
+
+// debutFenetreCarte retourne le 1er janvier du plus ancien des
+// `fenetreCarteAnnees` derniers millésimes présents dans l'index ("" si vide).
+func debutFenetreCarte(ctx context.Context, client *elasticsearch.Client, dvfIndex string) (string, error) {
+	var response struct {
+		Aggregations struct {
+			DerniereVente struct {
+				Value *float64 `json:"value"`
+			} `json:"derniere_vente"`
+		} `json:"aggregations"`
+	}
+	err := esx.Search(ctx, client, dvfIndex, map[string]any{
+		"size": 0,
+		"aggs": map[string]any{"derniere_vente": map[string]any{"max": map[string]any{"field": "date_mutation"}}},
+	}, &response)
+	if err != nil || response.Aggregations.DerniereVente.Value == nil {
+		return "", err
+	}
+	derniere := time.UnixMilli(int64(*response.Aggregations.DerniereVente.Value)).UTC().Year()
+	return fmt.Sprintf("%d-01-01", derniere-fenetreCarteAnnees+1), nil
+}
+
+// zonesQuery retient les mutations dont le prix au m² est calculable *et*
+// plausible, à partir de `depuis` s'il est renseigné.
+func zonesQuery(depuis string) map[string]any {
+	filters := []any{
 		map[string]any{"exists": map[string]any{"field": "prix_m2"}},
 		map[string]any{"range": map[string]any{"prix_m2": map[string]any{"gte": prixM2Min, "lte": prixM2Max}}},
-	}}}
+	}
+	if depuis != "" {
+		filters = append(filters, map[string]any{"range": map[string]any{"date_mutation": map[string]any{"gte": depuis}}})
+	}
+	return map[string]any{"bool": map[string]any{"filter": filters}}
 }
 
 type percentileBucket struct {
@@ -134,7 +165,7 @@ type compositeBucket struct {
 // par `errp`.
 func compositeBuckets(
 	ctx context.Context, client *elasticsearch.Client, index string,
-	sources []any, aggs map[string]any, errp *error,
+	query map[string]any, sources []any, aggs map[string]any, errp *error,
 ) func(yield func(compositeBucket) bool) {
 	return func(yield func(compositeBucket) bool) {
 		var after map[string]any
@@ -152,7 +183,7 @@ func compositeBuckets(
 				} `json:"aggregations"`
 			}
 			err := esx.Search(ctx, client, index, map[string]any{
-				"query": zonesQuery(),
+				"query": query,
 				"size":  0,
 				"aggs":  map[string]any{"zones": map[string]any{"composite": composite, "aggs": aggs}},
 			}, &response)
@@ -225,9 +256,10 @@ func parentOf(bucket compositeBucket) any {
 	return nil
 }
 
-// zoneDocuments produit les documents d'agrégat « tous millésimes confondus » d'un niveau.
+// zoneDocuments produit les documents d'agrégat d'un niveau, sur les
+// millésimes de la fenêtre de la carte (à partir de `depuis`).
 func zoneDocuments(
-	ctx context.Context, client *elasticsearch.Client, dvfIndex, niveau, calculeLe string, errp *error,
+	ctx context.Context, client *elasticsearch.Client, dvfIndex, niveau, calculeLe, depuis string, errp *error,
 ) func(yield func(es.Document) bool) {
 	return func(yield func(es.Document) bool) {
 		lvl := levels[niveau]
@@ -238,7 +270,7 @@ func zoneDocuments(
 			// INSEE en est une) : on le lit sur un document du bucket.
 			aggs["label"] = map[string]any{"top_hits": map[string]any{"size": 1, "_source": []string{lvl.labelField}}}
 		}
-		for bucket := range compositeBuckets(ctx, client, dvfIndex, levelSources(lvl), aggs, errp) {
+		for bucket := range compositeBuckets(ctx, client, dvfIndex, zonesQuery(depuis), levelSources(lvl), aggs, errp) {
 			prix, hasMedian := prixParCategorie(bucket)
 			var partPassoire *float64
 			if bucket.DPE.DocCount > 0 {
@@ -288,7 +320,7 @@ func serieDocuments(
 		if lvl.labelField != "" {
 			aggs["label"] = map[string]any{"top_hits": map[string]any{"size": 1, "_source": []string{lvl.labelField}}}
 		}
-		for bucket := range compositeBuckets(ctx, client, dvfIndex, sources, aggs, errp) {
+		for bucket := range compositeBuckets(ctx, client, dvfIndex, zonesQuery(""), sources, aggs, errp) {
 			prix, hasMedian := prixParCategorie(bucket)
 			if !hasMedian {
 				continue
@@ -336,6 +368,11 @@ func CalculeLe(now time.Time) string {
 // ne dépend pas du nombre de zones (des centaines de milliers de sections).
 func ComputeZones(ctx context.Context, client *elasticsearch.Client, dvfIndex, zonesAlias string) (success, failed int, err error) {
 	calculeLe := CalculeLe(time.Now())
+	depuis, err := debutFenetreCarte(ctx, client, dvfIndex)
+	if err != nil {
+		return 0, 0, fmt.Errorf("dvf: fenêtre de la carte : %w", err)
+	}
+	slog.Info("dvf_zones_window", "depuis", depuis)
 	run := func(kind, niveau string, documents func(errp *error) func(func(es.Document) bool)) error {
 		var iterErr error
 		s, f, err := es.BulkIndex(ctx, client, zonesAlias, documents(&iterErr))
@@ -353,7 +390,7 @@ func ComputeZones(ctx context.Context, client *elasticsearch.Client, dvfIndex, z
 
 	for _, niveau := range Niveaux {
 		if err := run("zones", niveau, func(errp *error) func(func(es.Document) bool) {
-			return zoneDocuments(ctx, client, dvfIndex, niveau, calculeLe, errp)
+			return zoneDocuments(ctx, client, dvfIndex, niveau, calculeLe, depuis, errp)
 		}); err != nil {
 			return success, failed, err
 		}
@@ -366,16 +403,69 @@ func ComputeZones(ctx context.Context, client *elasticsearch.Client, dvfIndex, z
 		}
 	}
 	slog.Info("dvf_zones_computed", "success", success, "errors", failed)
+	if failed == 0 {
+		if err := removeStaleZones(ctx, client, zonesAlias, calculeLe, success); err != nil {
+			slog.Error("dvf_zones_stale_removal_failed", "error", err.Error())
+		}
+	}
 	return success, failed, nil
 }
 
-// ZonesAreComputed indique si le calcul des zones est allé à son terme : on
-// teste la présence du dernier niveau calculé (les sections, de loin le plus
-// long, donc celui qu'un redémarrage interrompt).
-func ZonesAreComputed(ctx context.Context, client *elasticsearch.Client, zonesIndex string) (bool, error) {
-	n, err := esx.CountQuery(ctx, client, zonesIndex,
-		map[string]any{"term": map[string]any{"niveau": Niveaux[len(Niveaux)-1]}})
-	return n > 0, err
+// removeStaleZones supprime les zones qu'un calcul complet n'a pas réécrites :
+// une zone sans vente sous la règle actuelle garderait sinon ses anciens prix.
+// Garde-fou : plus de zones périmées que de zones calculées trahit un index DVF
+// incomplet, pas une évolution des données.
+func removeStaleZones(ctx context.Context, client *elasticsearch.Client, zonesAlias, calculeLe string, computed int) error {
+	query := map[string]any{"bool": map[string]any{"should": []any{
+		map[string]any{"range": map[string]any{"calcule_le": map[string]any{"lt": calculeLe}}},
+		map[string]any{"bool": map[string]any{"must_not": []any{
+			map[string]any{"exists": map[string]any{"field": "calcule_le"}},
+		}}},
+	}, "minimum_should_match": 1}}
+	stale, err := esx.CountQuery(ctx, client, zonesAlias, query)
+	if err != nil || stale == 0 {
+		return err
+	}
+	if stale > int64(computed) {
+		slog.Warn("dvf_zones_stale_removal_skipped", "stale", stale, "computed", computed)
+		return nil
+	}
+	deleted, err := esx.DeleteByQuery(ctx, client, zonesAlias, query)
+	if err == nil {
+		slog.Info("dvf_zones_stale_removed", "deleted", deleted)
+	}
+	return err
+}
+
+// CycleIsFresh indique si le dernier cycle DVF (ingestion, jointure, zones) est
+// allé à son terme il y a moins de `maxAge`.
+//
+// Un calcul complet supprime les zones des calculs précédents : la plus
+// *ancienne* date présente est donc celle du dernier calcul terminé. Des lignes
+// ingérées après elle trahissent un cycle interrompu avant la jointure ou les
+// zones. Une lecture en échec vaut « pas à jour » : mieux vaut un cycle de trop.
+// Une date absente vaut 0 : les lignes d'avant `ingere_le` n'imposent rien.
+func CycleIsFresh(ctx context.Context, client *elasticsearch.Client, dvfIndex, zonesIndex string, maxAge time.Duration) bool {
+	bound := func(index, kind, field string) (float64, error) {
+		var response struct {
+			Aggregations struct {
+				Bound struct {
+					Value float64 `json:"value"`
+				} `json:"bound"`
+			} `json:"aggregations"`
+		}
+		err := esx.Search(ctx, client, index, map[string]any{
+			"size": 0,
+			"aggs": map[string]any{"bound": map[string]any{kind: map[string]any{"field": field}}},
+		}, &response)
+		return response.Aggregations.Bound.Value, err
+	}
+	computed, err := bound(zonesIndex, "min", "calcule_le")
+	if err != nil || time.Since(time.UnixMilli(int64(computed))) > maxAge {
+		return false
+	}
+	ingested, err := bound(dvfIndex, "max", "ingere_le")
+	return err == nil && ingested <= computed
 }
 
 // LatestCalculeLe retourne la date du dernier calcul des zones, ou nil si

@@ -23,10 +23,13 @@ package dvf
 import (
 	"context"
 	"log/slog"
+	"math"
 	"slices"
 	"time"
 
-	"github.com/elastic/go-elasticsearch/v8"
+	"github.com/elastic/go-elasticsearch/v9"
+
+	"github.com/openhexa-fr/core/es"
 
 	"github.com/openhexa-fr/immo-back/internal/esx"
 )
@@ -39,13 +42,44 @@ const (
 	fenetreJours  = 548 // 18 mois : une rénovation majeure entre-temps reste l'exception
 	maxAdresses   = 200
 	maxHistorique = 200
+	// Écart de surface toléré entre le logement vendu et un DPE de la même
+	// adresse : arrondis et annexes comptées d'un côté seulement.
+	toleranceSurface = 0.10
 )
+
+// Seuls les logements reçoivent une étiquette : une cave ou un local
+// commercial vendu à une adresse d'habitation n'a pas le DPE de l'immeuble.
+var typesLogement = []string{"Maison", "Appartement"}
 
 // Diagnostic est un DPE candidat au rapprochement.
 type Diagnostic struct {
-	IdentifiantBAN    string  `json:"identifiant_ban"`
-	EtiquetteDPE      *string `json:"etiquette_dpe"`
-	DateEtablissement *string `json:"date_etablissement"`
+	IdentifiantBAN    string   `json:"identifiant_ban"`
+	EtiquetteDPE      *string  `json:"etiquette_dpe"`
+	DateEtablissement *string  `json:"date_etablissement"`
+	SurfaceHabitable  *float64 `json:"surface_habitable"`
+}
+
+// MemeLogement retient les diagnostics qui peuvent décrire le logement vendu.
+//
+// Tous les appartements d'un immeuble partagent l'identifiant BAN de son
+// adresse : sans ce filtre, la vente d'un T2 recevrait l'étiquette du studio
+// voisin. Un appartement n'est donc rapproché que des DPE de surface voisine
+// (à toleranceSurface près), et aucun si sa surface est inconnue. Une maison
+// est en général seule à son adresse : pas de filtre.
+func MemeLogement(diagnostics []Diagnostic, typeLocal *string, surface *int64) []Diagnostic {
+	if typeLocal == nil || *typeLocal != "Appartement" {
+		return diagnostics
+	}
+	if surface == nil || *surface <= 0 {
+		return nil
+	}
+	var retenus []Diagnostic
+	for _, d := range diagnostics {
+		if d.SurfaceHabitable != nil && math.Abs(*d.SurfaceHabitable-float64(*surface)) <= toleranceSurface*float64(*surface) {
+			retenus = append(retenus, d)
+		}
+	}
+	return retenus
 }
 
 func parseDate(raw *string) (time.Time, bool) {
@@ -98,7 +132,7 @@ func MeilleurDPE(diagnostics []Diagnostic, dateMutation string) (etiquette strin
 func dpeParIdentifiant(ctx context.Context, client *elasticsearch.Client, dpeIndex string, identifiants []string) (map[string][]Diagnostic, error) {
 	hits, err := esx.SearchHits[Diagnostic](ctx, client, dpeIndex, map[string]any{
 		"size":    maxDPEParLot,
-		"_source": []string{"identifiant_ban", "etiquette_dpe", "date_etablissement"},
+		"_source": []string{"identifiant_ban", "etiquette_dpe", "date_etablissement", "surface_habitable"},
 		"query": map[string]any{"bool": map[string]any{"filter": []any{
 			map[string]any{"terms": map[string]any{"identifiant_ban": identifiants}},
 			map[string]any{"exists": map[string]any{"field": "etiquette_dpe"}},
@@ -134,17 +168,22 @@ func JoindreDPE(ctx context.Context, client *elasticsearch.Client, dvfIndex, dpe
 	defer func() { esx.ClosePointInTime(context.WithoutCancel(ctx), client, pitID) }()
 
 	type mutation struct {
-		IdentifiantBAN string `json:"identifiant_ban"`
-		DateMutation   string `json:"date_mutation"`
+		IdentifiantBAN    string  `json:"identifiant_ban"`
+		DateMutation      string  `json:"date_mutation"`
+		TypeLocal         *string `json:"type_local"`
+		SurfaceReelleBati *int64  `json:"surface_reelle_bati"`
 	}
 	var examines int
 	var searchAfter []any
 	for {
 		request := map[string]any{
 			"size":    lotMutations,
-			"_source": []string{"identifiant_ban", "date_mutation"},
+			"_source": []string{"identifiant_ban", "date_mutation", "type_local", "surface_reelle_bati"},
 			"query": map[string]any{"bool": map[string]any{
-				"filter":   []any{map[string]any{"exists": map[string]any{"field": "identifiant_ban"}}},
+				"filter": []any{
+					map[string]any{"exists": map[string]any{"field": "identifiant_ban"}},
+					map[string]any{"terms": map[string]any{"type_local": typesLogement}},
+				},
 				"must_not": []any{map[string]any{"exists": map[string]any{"field": "etiquette_dpe"}}},
 			}},
 			// `_shard_doc` n'existe qu'avec un point-in-time, et c'est le seul tri
@@ -185,9 +224,9 @@ func JoindreDPE(ctx context.Context, client *elasticsearch.Client, dvfIndex, dpe
 			return rapproches, erreurs, err
 		}
 
-		var updates []esx.Update
+		var updates []es.Document
 		for _, hit := range hits {
-			candidats := diagnostics[hit.Source.IdentifiantBAN]
+			candidats := MemeLogement(diagnostics[hit.Source.IdentifiantBAN], hit.Source.TypeLocal, hit.Source.SurfaceReelleBati)
 			if len(candidats) == 0 {
 				continue
 			}
@@ -195,15 +234,15 @@ func JoindreDPE(ctx context.Context, client *elasticsearch.Client, dvfIndex, dpe
 			if !ok {
 				continue
 			}
-			doc := map[string]any{"etiquette_dpe": etiquette}
+			doc := es.Document{"_id": hit.ID, "etiquette_dpe": etiquette}
 			// Uniquement écrit quand pertinent : son absence équivaut à false.
 			if posterieur {
 				doc["etiquette_dpe_apres_vente"] = true
 			}
-			updates = append(updates, esx.Update{ID: hit.ID, Doc: doc})
+			updates = append(updates, doc)
 		}
 		if len(updates) > 0 {
-			success, failed, err := esx.BulkUpdate(ctx, client, dvfIndex, slices.Values(updates))
+			success, failed, err := es.BulkUpdate(ctx, client, dvfIndex, slices.Values(updates))
 			rapproches += success
 			erreurs += failed
 			if err != nil {

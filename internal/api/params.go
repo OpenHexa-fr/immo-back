@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/openhexa-fr/core/httpx"
 )
 
 const (
@@ -13,24 +15,16 @@ const (
 	maxSize     = 1000
 )
 
-// validationError décrit un paramètre invalide, dans la forme d'une entrée de
-// `detail` d'un 422 FastAPI.
-type validationError struct {
-	Loc  []string `json:"loc"`
-	Msg  string   `json:"msg"`
-	Type string   `json:"type"`
-}
-
 // query lit et valide les paramètres d'une requête, en accumulant les erreurs.
 type query struct {
 	values   url.Values
-	problems []validationError
+	problems []httpx.ValidationError
 }
 
 func newQuery(values url.Values) *query { return &query{values: values} }
 
 func (q *query) fail(name, msg, kind string) {
-	q.problems = append(q.problems, validationError{Loc: []string{"query", name}, Msg: msg, Type: kind})
+	q.problems = append(q.problems, httpx.ValidationError{Loc: []string{"query", name}, Msg: msg, Type: kind})
 }
 
 // str retourne la valeur du paramètre, ou nil s'il est absent.
@@ -51,9 +45,9 @@ func (q *query) float(name string) *float64 {
 	if raw == "" {
 		return nil
 	}
-	value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil {
-		q.fail(name, "Input should be a valid number, unable to parse string as a number", "float_parsing")
+	value, ok := httpx.ParseFloat(raw)
+	if !ok {
+		q.fail(name, "Input should be a valid finite number", "float_parsing")
 		return nil
 	}
 	return &value

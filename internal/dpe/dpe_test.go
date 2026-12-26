@@ -3,6 +3,7 @@ package dpe
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -132,8 +133,16 @@ func TestFetchPagesFollowsTheCursorAndStopsOnEmptyPage(t *testing.T) {
 	}
 }
 
-func esForIngest(t *testing.T, derniere string) (*estest.Recorder, func(http.ResponseWriter, *http.Request)) {
+func esForIngest(t *testing.T, derniere string, moissonComplete bool) (*estest.Recorder, func(http.ResponseWriter, *http.Request)) {
 	return nil, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/_mapping") && r.Method == http.MethodGet {
+			meta := map[string]any{}
+			if moissonComplete {
+				meta["moisson_complete_le"] = "2024-05-01T00:00:00Z"
+			}
+			estest.JSON(w, 200, map[string]any{"dpe-000001": map[string]any{"mappings": map[string]any{"_meta": meta}}})
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/_search") {
 			hits := []any{}
 			if derniere != "" {
@@ -149,7 +158,7 @@ func esForIngest(t *testing.T, derniere string) (*estest.Recorder, func(http.Res
 func TestIngestResumesFromTheLastReception(t *testing.T) {
 	var queries []string
 	source := ademe(t, &queries)
-	_, handler := esForIngest(t, "2024-05-10T00:00:00")
+	_, handler := esForIngest(t, "2024-05-10T00:00:00", true)
 	client, _ := estest.New(t, handler)
 
 	if _, _, err := Ingest(t.Context(), client, "dpe", source.URL, false); err != nil {
@@ -160,24 +169,71 @@ func TestIngestResumesFromTheLastReception(t *testing.T) {
 	}
 }
 
-func TestIngestIsCompleteWhenTheIndexIsEmpty(t *testing.T) {
+func TestIngestIsCompleteUntilAFullHarvestSucceeded(t *testing.T) {
+	// Index déjà partiellement rempli par une moisson interrompue : reprendre en
+	// incrémental depuis sa dernière réception perdrait tout ce qui n'a pas été lu.
 	var queries []string
 	source := ademe(t, &queries)
-	_, handler := esForIngest(t, "")
-	client, _ := estest.New(t, handler)
+	_, handler := esForIngest(t, "2024-05-10T00:00:00", false)
+	client, recorder := estest.New(t, handler)
 
 	if _, _, err := Ingest(t.Context(), client, "dpe", source.URL, false); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(queries[0], "qs=") || len(queries) != 3 {
-		t.Errorf("moisson complète sans découpage attendue : %v", queries)
+	if len(queries) != 3*len(Departements) || strings.Contains(queries[0], "date_reception_dpe%3A") {
+		t.Errorf("moisson intégrale découpée par département attendue : %d requêtes, %s", len(queries), queries[0])
+	}
+	marks := recorder.Find("PUT", "/dpe/_mapping")
+	if len(marks) != 1 || !strings.Contains(string(marks[0].Body), "moisson_complete_le") {
+		t.Errorf("la moisson aboutie doit être enregistrée : %+v", recorder.Requests())
+	}
+}
+
+func TestIngestDoesNotMarkAnInterruptedHarvest(t *testing.T) {
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer failing.Close()
+	_, handler := esForIngest(t, "", false)
+	client, recorder := estest.New(t, handler)
+
+	if _, _, err := Ingest(t.Context(), client, "dpe", failing.URL, false); err == nil {
+		t.Fatal("erreur attendue")
+	}
+	if len(recorder.Find("PUT", "/dpe/_mapping")) != 0 {
+		t.Error("une moisson interrompue ne doit pas être marquée complète")
+	}
+}
+
+func TestIngestDoesNotMarkAHarvestWithRejectedRows(t *testing.T) {
+	var queries []string
+	source := ademe(t, &queries)
+	_, handler := esForIngest(t, "", false)
+	client, recorder := estest.New(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_bulk" {
+			handler(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		items := []any{}
+		for range strings.Count(string(body), `{"index":`) {
+			items = append(items, map[string]any{"index": map[string]any{"status": 429}})
+		}
+		estest.JSON(w, 200, map[string]any{"errors": true, "items": items})
+	})
+
+	if _, failed, err := Ingest(t.Context(), client, "dpe", source.URL, false); err == nil || failed == 0 {
+		t.Fatalf("failed=%d err=%v : erreur attendue", failed, err)
+	}
+	if len(recorder.Find("PUT", "/dpe/_mapping")) != 0 {
+		t.Error("une moisson aux lignes refusées ne doit pas être marquée complète")
 	}
 }
 
 func TestIngestCompletSplitsByDepartement(t *testing.T) {
 	var queries []string
 	source := ademe(t, &queries)
-	_, handler := esForIngest(t, "2024-05-10")
+	_, handler := esForIngest(t, "2024-05-10", true)
 	client, _ := estest.New(t, handler)
 
 	if _, _, err := Ingest(t.Context(), client, "dpe", source.URL, true); err != nil {

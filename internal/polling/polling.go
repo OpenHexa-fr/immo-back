@@ -1,90 +1,52 @@
 // Package polling fait tourner l'ingestion dans le serveur web
-// (INGESTION_MODE=in_process) : une boucle par source, plus un rattrapage du
-// calcul des zones au démarrage.
+// (INGESTION_MODE=in_process) : une boucle par source.
 package polling
 
 import (
 	"context"
 	"log/slog"
 	"sync"
-	"time"
 
-	"github.com/elastic/go-elasticsearch/v8"
+	"github.com/elastic/go-elasticsearch/v9"
 
-	"github.com/openhexa-fr/core/es"
+	"github.com/openhexa-fr/core/polling"
 
 	"github.com/openhexa-fr/immo-back/internal/config"
 	"github.com/openhexa-fr/immo-back/internal/dpe"
 	"github.com/openhexa-fr/immo-back/internal/dvf"
 )
 
-// IndexHasData indique si `indexAlias` contient déjà au moins un document.
-// Sans ce test, un redémarrage relancerait l'ingestion initiale (fichiers
-// nationaux volumineux) alors que les données sont déjà indexées. Si le
-// comptage échoue, on retente l'ingestion par prudence.
-func IndexHasData(ctx context.Context, client *elasticsearch.Client, indexAlias string) bool {
-	n, err := es.Count(ctx, client, indexAlias)
-	return err == nil && n > 0
-}
-
-// Loop interroge périodiquement une source et réindexe, sans jamais s'arrêter
-// sur erreur. Si `skipInitial` retourne true (l'index a déjà des données), le
-// premier passage immédiat est sauté au profit du prochain intervalle.
-func Loop(ctx context.Context, name string, interval time.Duration, skipInitial func(context.Context) bool, ingest func(context.Context) error) {
-	run := func() {
-		if err := ingest(ctx); err != nil && ctx.Err() == nil {
-			slog.Error(name+"_polling_failed", "error", err.Error())
-		}
-	}
-	if skipInitial != nil && skipInitial(ctx) {
-		slog.Info(name+"_polling_initial_run_skipped", "reason", "index_already_populated")
-	} else {
-		run()
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			run()
-		}
-	}
+func dvfSources(settings config.Settings) dvf.Sources {
+	return dvf.Sources{IndexURL: settings.DVFIndexURL, DataURL: settings.DVFDataURL, ArchiveDir: settings.DVFArchiveDir}
 }
 
 // Start lance les boucles d'ingestion en tâche de fond ; le WaitGroup
 // retourné se libère quand `ctx` est annulé et que les boucles ont rendu la main.
 //
-// Le cycle DVF enchaîne ingestion des millésimes, rapprochement avec les DPE
-// et recalcul des zones (qui en dérivent). Le cycle DPE est incrémental.
+// Le cycle DVF enchaîne ingestion des millésimes modifiés, rapprochement avec
+// les DPE et recalcul des zones (qui en dérivent). Le cycle DPE est incrémental
+// une fois une moisson intégrale aboutie.
 func Start(ctx context.Context, client *elasticsearch.Client, settings config.Settings) *sync.WaitGroup {
 	dvfAlias, dpeAlias, zonesAlias := settings.Alias("dvf"), settings.Alias("dpe"), settings.Alias("dvf-zones")
 	var wg sync.WaitGroup
 
-	wg.Add(3)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		// Rattrapage : sans lui, un index de zones vide (premier déploiement,
-		// calcul interrompu) attendrait la prochaine ingestion DVF — jusqu'à une
-		// semaine — puisque l'ingestion initiale est sautée quand DVF est peuplé.
-		if !IndexHasData(ctx, client, dvfAlias) {
-			return
-		}
-		if computed, err := dvf.ZonesAreComputed(ctx, client, zonesAlias); err == nil && computed {
-			return
-		}
-		slog.Info("dvf_zones_backfill_started")
-		if _, _, err := dvf.ComputeZones(ctx, client, dvfAlias, zonesAlias); err != nil && ctx.Err() == nil {
-			slog.Error("dvf_zones_backfill_failed", "error", err.Error())
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		Loop(ctx, "dvf", settings.DVFPollingInterval,
-			func(ctx context.Context) bool { return IndexHasData(ctx, client, dvfAlias) },
+		// L'intervalle repart de zéro à chaque démarrage : le premier passage n'est
+		// sauté que si le dernier cycle est récent et complet, sans quoi un serveur
+		// redémarré chaque semaine ne mettrait jamais DVF à jour.
+		polling.Loop(ctx, "dvf", settings.DVFPollingInterval,
+			func(ctx context.Context) bool {
+				return dvf.CycleIsFresh(ctx, client, dvfAlias, zonesAlias, settings.DVFPollingInterval)
+			},
 			func(ctx context.Context) error {
-				dvf.IngestYears(ctx, client, dvfAlias, settings.DVFDataURLs())
+				// Un millésime en échec est journalisé et retenté au prochain
+				// cycle (sa version n'est pas mémorisée) ; la jointure et les
+				// zones tournent quand même sur les données déjà indexées.
+				if _, _, err := dvf.IngestYears(ctx, client, dvfAlias, dvfSources(settings), false); err != nil {
+					slog.Error("dvf_ingestion_failed", "error", err.Error())
+				}
 				if _, _, err := dvf.JoindreDPE(ctx, client, dvfAlias, dpeAlias); err != nil {
 					slog.Error("dvf_dpe_jointure_failed", "error", err.Error())
 				}
@@ -94,8 +56,10 @@ func Start(ctx context.Context, client *elasticsearch.Client, settings config.Se
 	}()
 	go func() {
 		defer wg.Done()
-		Loop(ctx, "dpe", settings.DPEPollingInterval,
-			func(ctx context.Context) bool { return IndexHasData(ctx, client, dpeAlias) },
+		// Une moisson intégrale interrompue (redémarrage, incident réseau) est
+		// relancée dès le démarrage, sans attendre l'intervalle.
+		polling.Loop(ctx, "dpe", settings.DPEPollingInterval,
+			func(ctx context.Context) bool { return dpe.MoissonComplete(ctx, client, dpeAlias) },
 			func(ctx context.Context) error {
 				_, _, err := dpe.Ingest(ctx, client, dpeAlias, settings.DPEDataURL, false)
 				return err

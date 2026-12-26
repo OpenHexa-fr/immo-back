@@ -3,14 +3,12 @@ package dvf
 import (
 	"bytes"
 	"compress/gzip"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
-	"github.com/openhexa-fr/core/estest"
+	"github.com/openhexa-fr/core/es"
 )
 
 func ptr[T any](v T) *T { return &v }
@@ -36,8 +34,8 @@ func TestDocumentBuildsDeterministicID(t *testing.T) {
 	if !reflect.DeepEqual(document["location"], map[string]any{"lat": 43.29, "lon": 5.37}) {
 		t.Errorf("location = %v", document["location"])
 	}
-	if *document["code_section"].(*string) != "13001000AB" || *document["prix_m2"].(*float64) != 3125 {
-		t.Errorf("section=%v prix=%v", document["code_section"], document["prix_m2"])
+	if *document["code_section"].(*string) != "13001000AB" || document["doc_id"] != document["_id"] {
+		t.Errorf("section=%v doc_id=%v", document["code_section"], document["doc_id"])
 	}
 	row.Occurrence = 1
 	if Document(row)["_id"] == document["_id"] {
@@ -45,21 +43,62 @@ func TestDocumentBuildsDeterministicID(t *testing.T) {
 	}
 }
 
-func TestPrixM2FallsBackToSurfaceTerrain(t *testing.T) {
-	if got := PrixM2(100000, nil, ptr[int64](1000)); got == nil || *got != 100 {
-		t.Errorf("terrain : %v", got)
+func prixOf(t *testing.T, rows ...Row) ([]any, []es.Document) {
+	t.Helper()
+	var prix []any
+	var documents []es.Document
+	for document := range MutationDocuments(slices.Values(rows)) {
+		documents = append(documents, document)
+		if p, ok := document["prix_m2"].(*float64); ok && p != nil {
+			prix = append(prix, *p)
+		} else {
+			prix = append(prix, nil)
+		}
 	}
-	if got := PrixM2(100000, ptr[int64](0), ptr[int64](1000)); got == nil || *got != 100 {
-		t.Errorf("surface bâtie nulle : repli sur le terrain attendu, reçu %v", got)
+	return prix, documents
+}
+
+func TestMutationPriceIsCarriedByOneBuiltRow(t *testing.T) {
+	// Maison de 100 m² sur sa parcelle (deux natures de culture : deux lignes
+	// pour le même local), plus une parcelle annexe de 500 m², vendues 300 000 €.
+	maison := Row{IDMutation: "m1", ValeurFonciere: 300000, IDParcelle: ptr("A1"), CodeTypeLocal: ptr("1"),
+		SurfaceReelleBati: ptr[int64](100), SurfaceTerrain: ptr[int64](400)}
+	jardin := maison
+	jardin.SurfaceTerrain = ptr[int64](200)
+	annexe := Row{IDMutation: "m1", ValeurFonciere: 300000, IDParcelle: ptr("A2"), SurfaceTerrain: ptr[int64](500)}
+
+	prix, _ := prixOf(t, annexe, maison, jardin)
+
+	// 300 000 / 100 m², sur la ligne bâtie seulement : jamais 600 €/m² de « terrain ».
+	if !reflect.DeepEqual(prix, []any{nil, 3000.0, nil}) {
+		t.Errorf("prix par ligne : %v", prix)
 	}
-	if got := PrixM2(0, ptr[int64](80), nil); got != nil {
-		t.Errorf("valeur nulle : %v", *got)
+}
+
+func TestBlockSaleDividesByTheTotalBuiltSurface(t *testing.T) {
+	appartement := func(lot string) Row {
+		return Row{IDMutation: "m1", ValeurFonciere: 1_000_000, IDParcelle: ptr("A1"), CodeTypeLocal: ptr("2"),
+			Lot1Numero: ptr(lot), SurfaceReelleBati: ptr[int64](50)}
 	}
-	if got := PrixM2(100000, nil, nil); got != nil {
-		t.Errorf("sans surface : %v", *got)
+	autre := Row{IDMutation: "m2", ValeurFonciere: 200000, IDParcelle: ptr("B1"), SurfaceReelleBati: ptr[int64](40)}
+
+	prix, documents := prixOf(t, appartement("1"), appartement("2"), appartement("3"), appartement("4"), autre)
+
+	// 4 appartements de 50 m² vendus en bloc : 1 000 000 / 200 m², pas 20 000 €/m² × 4.
+	if !reflect.DeepEqual(prix, []any{5000.0, nil, nil, nil, 5000.0}) || len(documents) != 5 {
+		t.Errorf("prix par ligne : %v", prix)
 	}
-	if got := PrixM2(100000, ptr[int64](3), nil); *got != 33333.33 {
-		t.Errorf("arrondi : %v", *got)
+}
+
+func TestLandOnlyMutationUsesDistinctParcels(t *testing.T) {
+	parcelle := Row{IDMutation: "m1", ValeurFonciere: 100000, IDParcelle: ptr("A1"), SurfaceTerrain: ptr[int64](1000)}
+	culture := parcelle // même parcelle, autre nature de culture : surface déjà comptée
+
+	if prix, _ := prixOf(t, parcelle, culture); !reflect.DeepEqual(prix, []any{100.0, nil}) {
+		t.Errorf("prix : %v", prix)
+	}
+	if prix, _ := prixOf(t, Row{IDMutation: "m1", ValeurFonciere: 0, SurfaceTerrain: ptr[int64](10)}); prix[0] != nil {
+		t.Errorf("valeur nulle : %v", prix)
 	}
 }
 
@@ -205,47 +244,5 @@ func TestParseRowsRequiresKnownColumns(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "absente") {
 		t.Errorf("erreur attendue sur colonne manquante, reçu %v", err)
-	}
-}
-
-func TestIngestStreamsTheFileIntoBulk(t *testing.T) {
-	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, csvHeader+csvMaison)
-	}))
-	defer source.Close()
-	client, recorder := estest.New(t, func(w http.ResponseWriter, r *http.Request) {
-		estest.JSON(w, 200, map[string]any{"errors": false, "items": []any{
-			map[string]any{"index": map[string]any{"_id": "x", "status": 201}},
-		}})
-	})
-
-	success, failed, err := Ingest(t.Context(), client, "openhexa-immo-dvf", source.URL)
-
-	if err != nil || success != 1 || failed != 0 {
-		t.Fatalf("success=%d failed=%d err=%v", success, failed, err)
-	}
-	bulk := recorder.Find("POST", "/_bulk")
-	if len(bulk) != 1 || !strings.Contains(string(bulk[0].Body), `"identifiant_ban":"01158_0090_00454"`) {
-		t.Errorf("bulk : %+v", bulk)
-	}
-}
-
-func TestIngestYearsContinuesPastAFailingYear(t *testing.T) {
-	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, csvHeader+csvMaison)
-	}))
-	defer good.Close()
-	missing := httptest.NewServer(http.NotFoundHandler())
-	defer missing.Close()
-	client, _ := estest.New(t, func(w http.ResponseWriter, r *http.Request) {
-		estest.JSON(w, 200, map[string]any{"errors": false, "items": []any{
-			map[string]any{"index": map[string]any{"_id": "x", "status": 201}},
-		}})
-	})
-
-	success, failed := IngestYears(t.Context(), client, "idx", []string{missing.URL, good.URL, good.URL})
-
-	if success != 2 || failed != 0 {
-		t.Errorf("success=%d failed=%d", success, failed)
 	}
 }

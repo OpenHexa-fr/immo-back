@@ -12,7 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/elastic/go-elasticsearch/v8"
+	"github.com/elastic/go-elasticsearch/v9"
+
+	"github.com/openhexa-fr/core/httpx"
 
 	"github.com/openhexa-fr/immo-back/internal/httpcache"
 )
@@ -47,7 +49,7 @@ func (s *Server) Handler() http.Handler {
 		writeDetail(w, r, http.StatusNotFound, "Not Found")
 	})
 
-	return accessLog(cors(s.cacheHeaders(mux)))
+	return httpx.AccessLog(httpx.CORS(s.cacheHeaders(mux)))
 }
 
 // Seuil de compression : les réponses de recherche sont du JSON très

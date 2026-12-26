@@ -171,3 +171,21 @@ func TestHistoriqueDPEParcelleEmptyWithoutAddress(t *testing.T) {
 		t.Errorf("diagnostics=%v err=%v requêtes=%d", diagnostics, err, len(recorder.Requests()))
 	}
 }
+
+func TestMemeLogementSeparatesTheFlatsOfOneBuilding(t *testing.T) {
+	immeuble := []Diagnostic{
+		{EtiquetteDPE: ptr("G"), SurfaceHabitable: ptr(18.0)}, // studio voisin
+		{EtiquetteDPE: ptr("C"), SurfaceHabitable: ptr(46.5)}, // le T2 vendu
+		{EtiquetteDPE: ptr("D")},                              // surface inconnue
+	}
+
+	if got := MemeLogement(immeuble, ptr("Appartement"), ptr[int64](45)); len(got) != 1 || *got[0].EtiquetteDPE != "C" {
+		t.Errorf("appartement de 45 m² : %+v", got)
+	}
+	if got := MemeLogement(immeuble, ptr("Appartement"), nil); got != nil {
+		t.Errorf("appartement sans surface : aucun rapprochement sûr, reçu %+v", got)
+	}
+	if got := MemeLogement(immeuble, ptr("Maison"), ptr[int64](45)); len(got) != 3 {
+		t.Errorf("une maison est seule à son adresse : %+v", got)
+	}
+}
