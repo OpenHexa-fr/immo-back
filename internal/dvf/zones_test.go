@@ -169,18 +169,31 @@ func TestComputeZonesFollowsCompositePaginationAndPlausibleQuery(t *testing.T) {
 	}
 }
 
-func TestZonesAreComputedChecksTheLastLevel(t *testing.T) {
-	client, recorder := estest.New(t, func(w http.ResponseWriter, r *http.Request) {
-		estest.JSON(w, 200, map[string]any{"count": 3})
-	})
-
-	computed, err := ZonesAreComputed(t.Context(), client, "zones")
-
-	if err != nil || !computed {
-		t.Fatalf("computed=%v err=%v", computed, err)
-	}
-	if !strings.Contains(string(recorder.Requests()[0].Body), `{"term":{"niveau":"section"}}`) {
-		t.Errorf("requête : %s", recorder.Requests()[0].Body)
+func TestCycleIsFresh(t *testing.T) {
+	ago := func(d time.Duration) any { return time.Now().Add(-d).UnixMilli() }
+	for _, c := range []struct {
+		name               string
+		computed, ingested any
+		status             int
+		want               bool
+	}{
+		{"cycle récent", ago(time.Hour), ago(2 * time.Hour), 200, true},
+		{"lignes sans ingere_le", ago(time.Hour), nil, 200, true},
+		{"cycle trop ancien", ago(48 * time.Hour), ago(72 * time.Hour), 200, false},
+		{"interrompu avant les zones", ago(2 * time.Hour), ago(time.Hour), 200, false},
+		{"zones jamais calculées", nil, ago(time.Hour), 200, false},
+		{"Elasticsearch en erreur", ago(time.Hour), ago(2 * time.Hour), 500, false},
+	} {
+		client, _ := estest.New(t, func(w http.ResponseWriter, r *http.Request) {
+			value := c.ingested
+			if strings.HasPrefix(r.URL.Path, "/zones/") {
+				value = c.computed
+			}
+			estest.JSON(w, c.status, map[string]any{"aggregations": map[string]any{"bound": map[string]any{"value": value}}})
+		})
+		if got := CycleIsFresh(t.Context(), client, "dvf", "zones", 24*time.Hour); got != c.want {
+			t.Errorf("%s : %v", c.name, got)
+		}
 	}
 }
 

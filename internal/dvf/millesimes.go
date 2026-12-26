@@ -39,9 +39,12 @@ const downloadTimeout = 30 * time.Minute
 // `Last-Modified` du dernier fichier ingéré avec succès.
 const metaSources = "sources_ingerees"
 
-// maxStaleShare borne la part d'un millésime que removeStaleYear accepte de
-// supprimer : une correction retire quelques lignes, pas un dixième du fichier.
-const maxStaleShare = 0.10
+// minRepublishedShare est la taille minimale d'une republication, rapportée à
+// la version déjà indexée : en deçà, le fichier est jugé tronqué et l'ancienne
+// version est conservée. La part de lignes *remplacées*, elle, ne dit rien :
+// `id_mutation` n'est pas stable d'une livraison à l'autre, donc une livraison
+// normale peut changer l'`_id` de toutes les lignes.
+const minRepublishedShare = 0.90
 
 // Sources décrit où trouver les fichiers DVF.
 type Sources struct {
@@ -179,7 +182,8 @@ func IngestYears(
 		}
 		s, f, err := ingestURL(ctx, client, indexAlias, sourceURL, year, sources.ArchiveDir)
 		record(year, s, f, err)
-		if err == nil && version != "" {
+		// Des lignes refusées par Elasticsearch laissent le millésime à refaire.
+		if err == nil && f == 0 && version != "" {
 			known[sourceURL] = version
 			if err := esx.SetMeta(ctx, client, indexAlias, metaSources, known); err != nil {
 				slog.Warn("dvf_sources_meta_not_saved", "error", err.Error())
@@ -241,6 +245,10 @@ func ingestURL(
 		}
 	}
 
+	previous, err := indexedVersionSize(ctx, client, indexAlias, year)
+	if err != nil {
+		return 0, 0, err
+	}
 	start := time.Now().UTC()
 	success, failed, err = Ingest(ctx, client, indexAlias, source, start.Format(time.RFC3339))
 	if err != nil {
@@ -265,7 +273,7 @@ func ingestURL(
 		}
 	}
 	if failed == 0 && year != 0 {
-		if err := removeStaleYear(ctx, client, indexAlias, year, start, success); err != nil {
+		if err := removeStaleYear(ctx, client, indexAlias, year, start, success, previous); err != nil {
 			slog.Error("dvf_stale_removal_failed", "annee", year, "error", err.Error())
 		}
 	}
@@ -279,6 +287,10 @@ func ingestFile(ctx context.Context, client *elasticsearch.Client, indexAlias, p
 		return 0, 0, err
 	}
 	defer file.Close()
+	previous, err := indexedVersionSize(ctx, client, indexAlias, year)
+	if err != nil {
+		return 0, 0, err
+	}
 	start := time.Now().UTC()
 	success, failed, err = Ingest(ctx, client, indexAlias, file, start.Format(time.RFC3339))
 	if err != nil {
@@ -286,24 +298,58 @@ func ingestFile(ctx context.Context, client *elasticsearch.Client, indexAlias, p
 	}
 	slog.Info("dvf_ingestion_completed", "source", path, "success", success, "errors", failed)
 	if failed == 0 {
-		if err := removeStaleYear(ctx, client, indexAlias, year, start, success); err != nil {
+		if err := removeStaleYear(ctx, client, indexAlias, year, start, success, previous); err != nil {
 			slog.Error("dvf_stale_removal_failed", "annee", year, "error", err.Error())
 		}
 	}
 	return success, failed, nil
 }
 
+func yearFilter(year int) map[string]any {
+	return map[string]any{"range": map[string]any{"date_mutation": map[string]any{
+		"gte": fmt.Sprintf("%d-01-01", year), "lt": fmt.Sprintf("%d-01-01", year+1),
+	}}}
+}
+
+// indexedVersionSize retourne le nombre de lignes de la version indexée du
+// millésime `year`, à lire avant de le réingérer.
+//
+// Les lignes d'une ingestion partagent leur `ingere_le` : on retient le plus
+// gros groupe, et non le total, que gonfleraient les restes d'une ingestion
+// interrompue.
+func indexedVersionSize(ctx context.Context, client *elasticsearch.Client, indexAlias string, year int) (int64, error) {
+	var response struct {
+		Aggregations struct {
+			Versions struct {
+				Buckets []struct {
+					DocCount int64 `json:"doc_count"`
+				} `json:"buckets"`
+			} `json:"versions"`
+		} `json:"aggregations"`
+	}
+	err := esx.Search(ctx, client, indexAlias, map[string]any{
+		"size":  0,
+		"query": yearFilter(year),
+		"aggs": map[string]any{"versions": map[string]any{"terms": map[string]any{
+			"field": "ingere_le", "size": 1, "missing": "1970-01-01T00:00:00Z",
+		}}},
+	}, &response)
+	if err != nil || len(response.Aggregations.Versions.Buckets) == 0 {
+		return 0, err
+	}
+	return response.Aggregations.Versions.Buckets[0].DocCount, nil
+}
+
 // removeStaleYear supprime les lignes du millésime `year` que l'ingestion
 // complète commencée à `start` n'a pas réécrites : retirées ou corrigées par
-// la republication (une correction change la clé, donc l'`_id`). Les
-// documents d'avant `ingere_le` comptent comme non réécrits.
+// la republication, ou renumérotées par elle (`id_mutation` entre dans l'`_id`).
+// Les documents d'avant `ingere_le` comptent comme non réécrits. `previous` est
+// la taille de la version remplacée (voir indexedVersionSize).
 func removeStaleYear(
-	ctx context.Context, client *elasticsearch.Client, indexAlias string, year int, start time.Time, ingested int,
+	ctx context.Context, client *elasticsearch.Client, indexAlias string, year int, start time.Time, ingested int, previous int64,
 ) error {
 	query := map[string]any{"bool": map[string]any{
-		"filter": []any{map[string]any{"range": map[string]any{"date_mutation": map[string]any{
-			"gte": fmt.Sprintf("%d-01-01", year), "lt": fmt.Sprintf("%d-01-01", year+1),
-		}}}},
+		"filter": []any{yearFilter(year)},
 		"should": []any{
 			map[string]any{"range": map[string]any{"ingere_le": map[string]any{"lt": start.Format(time.RFC3339)}}},
 			map[string]any{"bool": map[string]any{"must_not": []any{
@@ -316,8 +362,8 @@ func removeStaleYear(
 	if err != nil || stale == 0 {
 		return err
 	}
-	if float64(stale) > maxStaleShare*float64(ingested) {
-		slog.Warn("dvf_stale_removal_skipped", "annee", year, "stale", stale, "ingested", ingested)
+	if float64(ingested) < minRepublishedShare*float64(previous) {
+		slog.Warn("dvf_stale_removal_skipped", "annee", year, "stale", stale, "ingested", ingested, "previous", previous)
 		return nil
 	}
 	deleted, err := esx.DeleteByQuery(ctx, client, indexAlias, query)

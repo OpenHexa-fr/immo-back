@@ -14,6 +14,7 @@ func Mapping() map[string]any {
 			// `search_after` (l'`_id` lui-même ne l'est pas).
 			"doc_id":                    es.Keyword(),
 			"date_mutation":             es.Date(),
+			"ingere_le":                 es.Date(),
 			"valeur_fonciere":           es.Float(),
 			"surface_reelle_bati":       es.Integer(),
 			"surface_terrain":           es.Integer(),

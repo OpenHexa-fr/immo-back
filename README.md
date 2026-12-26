@@ -112,8 +112,8 @@ Variables d'environnement (voir `.env.example`, chargé automatiquement s'il exi
   l'index DPE (`moisson_complete_le`). Sans elle, la moisson est intégrale et
   découpée par département, et relancée dès le démarrage : une moisson
   interrompue ne laisse jamais de trou silencieux.
-- Au démarrage, un index déjà peuplé saute le premier passage, et les zones
-  manquantes sont recalculées.
+- Au démarrage, le cycle DVF est sauté si le dernier est allé à son terme il y
+  a moins d'un intervalle ; un cycle ancien ou interrompu est relancé.
 
 ### Historique : rien n'est perdu
 
@@ -128,7 +128,8 @@ L'État ne publie que les cinq derniers millésimes DVF ; OpenHexa garde tout.
   années archivées : un changement de calcul s'applique à tout l'historique.
 - Quand l'État republie un millésime encore en ligne, les lignes qu'il a
   retirées ou corrigées sont supprimées de l'index (champ `ingere_le`), sauf si
-  plus de 10 % du millésime disparaîtrait : le fichier est alors jugé suspect.
+  le nouveau fichier compte moins de 90 % des lignes de la version précédente :
+  il est alors jugé tronqué.
 - La carte résume les **5 derniers millésimes** présents dans l'index ; les
   séries d'évolution couvrent tout l'historique.
 

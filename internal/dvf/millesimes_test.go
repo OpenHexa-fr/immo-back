@@ -20,6 +20,10 @@ type fakeES struct {
 	mu    sync.Mutex
 	meta  map[string]any
 	stale int
+	// previous est la taille de la version déjà indexée du millésime.
+	previous int
+	// bulkStatus est le statut rendu pour chaque ligne (201 par défaut).
+	bulkStatus int
 }
 
 func (f *fakeES) handle(t *testing.T) http.HandlerFunc {
@@ -33,12 +37,16 @@ func (f *fakeES) handle(t *testing.T) http.HandlerFunc {
 			for line := range strings.SplitSeq(strings.TrimSpace(string(body)), "\n") {
 				var action map[string]map[string]any
 				if json.Unmarshal([]byte(line), &action) == nil && action["index"] != nil {
-					items = append(items, map[string]any{"index": map[string]any{"_id": action["index"]["_id"], "status": 201}})
+					items = append(items, map[string]any{"index": map[string]any{"_id": action["index"]["_id"], "status": max(f.bulkStatus, 201)}})
 				}
 			}
-			estest.JSON(w, 200, map[string]any{"errors": false, "items": items})
+			estest.JSON(w, 200, map[string]any{"errors": f.bulkStatus > 299, "items": items})
 		case strings.HasSuffix(r.URL.Path, "/_mapping") && r.Method == http.MethodGet:
 			estest.JSON(w, 200, map[string]any{"dvf-000001": map[string]any{"mappings": map[string]any{"_meta": f.meta}}})
+		case strings.HasSuffix(r.URL.Path, "/_search"):
+			estest.JSON(w, 200, map[string]any{"aggregations": map[string]any{"versions": map[string]any{
+				"buckets": []any{map[string]any{"doc_count": f.previous}},
+			}}})
 		case strings.HasSuffix(r.URL.Path, "/_count"):
 			estest.JSON(w, 200, map[string]any{"count": f.stale})
 		case strings.HasSuffix(r.URL.Path, "/_delete_by_query"):
@@ -151,6 +159,19 @@ func TestIngestYearsSkipsAnUnchangedFile(t *testing.T) {
 	}
 }
 
+func TestIngestYearsRetriesAYearWithRejectedRows(t *testing.T) {
+	source := geoDVF(t, map[int]string{2025: csvHeader + csvMaison})
+	es := &fakeES{bulkStatus: 429}
+	client, recorder := estest.New(t, es.handle(t))
+
+	if _, failed, err := IngestYears(t.Context(), client, "dvf", Sources{IndexURL: source.URL + "/csv/"}, false); err != nil || failed != 1 {
+		t.Fatalf("failed=%d err=%v", failed, err)
+	}
+	if len(recorder.Find("PUT", "/dvf/_mapping")) != 0 {
+		t.Error("un millésime aux lignes refusées ne doit pas être mémorisé comme ingéré")
+	}
+}
+
 func TestRepublicationRemovesOnlyTheYearsWithdrawnRows(t *testing.T) {
 	// Millésime republié de 20 ventes.
 	file := csvHeader
@@ -159,9 +180,18 @@ func TestRepublicationRemovesOnlyTheYearsWithdrawnRows(t *testing.T) {
 	}
 	source := geoDVF(t, map[int]string{2025: file})
 
-	// 2 lignes retirées sur 20 : une correction ; 5 sur 20 : un fichier suspect.
-	for stale, wantDelete := range map[int]bool{0: false, 2: true, 5: false} {
-		es := &fakeES{stale: stale}
+	for _, c := range []struct {
+		name            string
+		previous, stale int
+		wantDelete      bool
+	}{
+		{"rien à retirer", 20, 0, false},
+		{"quelques lignes corrigées", 22, 2, true},
+		{"id_mutation tous renumérotés", 20, 20, true},
+		{"fichier deux fois plus court", 40, 40, false},
+	} {
+		stale, wantDelete := c.stale, c.wantDelete
+		es := &fakeES{stale: stale, previous: c.previous}
 		client, recorder := estest.New(t, es.handle(t))
 
 		if _, _, err := IngestYears(t.Context(), client, "dvf", Sources{IndexURL: source.URL + "/csv/"}, true); err != nil {
@@ -170,7 +200,7 @@ func TestRepublicationRemovesOnlyTheYearsWithdrawnRows(t *testing.T) {
 
 		deletes := recorder.Find("POST", "/dvf/_delete_by_query")
 		if (len(deletes) == 1) != wantDelete {
-			t.Errorf("%d lignes périmées : %d suppressions", stale, len(deletes))
+			t.Errorf("%s : %d suppressions", c.name, len(deletes))
 			continue
 		}
 		if wantDelete && !strings.Contains(string(deletes[0].Body), `"date_mutation":{"gte":"2025-01-01","lt":"2026-01-01"}`) {

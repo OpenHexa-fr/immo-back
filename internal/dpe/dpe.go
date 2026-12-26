@@ -256,6 +256,11 @@ func DerniereReception(ctx context.Context, client *elasticsearch.Client, indexA
 // dernière moisson intégrale allée à son terme.
 const metaMoissonComplete = "moisson_complete_le"
 
+// maxFailedRatio : au-delà d'un refus d'Elasticsearch pour 1 000 diagnostics, une
+// moisson intégrale n'est pas considérée comme aboutie. Pas de tolérance nulle :
+// une seule ligne durablement invalide relancerait chaque jour des heures de moisson.
+const maxFailedRatio = 1000
+
 // MoissonComplete indique si une moisson intégrale a déjà abouti. Tant que ce
 // n'est pas le cas, le mode incrémental est interdit : il repartirait de la
 // date de réception la plus récente déjà indexée, et tout ce qu'une moisson
@@ -321,6 +326,9 @@ func Ingest(ctx context.Context, client *elasticsearch.Client, indexAlias, sourc
 		}
 	}
 	if complet {
+		if failed*maxFailedRatio > success {
+			return success, failed, fmt.Errorf("dpe: %d diagnostics refusés par Elasticsearch, moisson à refaire", failed)
+		}
 		if err := esx.SetMeta(ctx, client, indexAlias, metaMoissonComplete, time.Now().UTC().Format(time.RFC3339)); err != nil {
 			return success, failed, fmt.Errorf("dpe: moisson complète non enregistrée : %w", err)
 		}

@@ -3,6 +3,7 @@ package dpe
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -201,6 +202,31 @@ func TestIngestDoesNotMarkAnInterruptedHarvest(t *testing.T) {
 	}
 	if len(recorder.Find("PUT", "/dpe/_mapping")) != 0 {
 		t.Error("une moisson interrompue ne doit pas être marquée complète")
+	}
+}
+
+func TestIngestDoesNotMarkAHarvestWithRejectedRows(t *testing.T) {
+	var queries []string
+	source := ademe(t, &queries)
+	_, handler := esForIngest(t, "", false)
+	client, recorder := estest.New(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_bulk" {
+			handler(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		items := []any{}
+		for range strings.Count(string(body), `{"index":`) {
+			items = append(items, map[string]any{"index": map[string]any{"status": 429}})
+		}
+		estest.JSON(w, 200, map[string]any{"errors": true, "items": items})
+	})
+
+	if _, failed, err := Ingest(t.Context(), client, "dpe", source.URL, false); err == nil || failed == 0 {
+		t.Fatalf("failed=%d err=%v : erreur attendue", failed, err)
+	}
+	if len(recorder.Find("PUT", "/dpe/_mapping")) != 0 {
+		t.Error("une moisson aux lignes refusées ne doit pas être marquée complète")
 	}
 }
 

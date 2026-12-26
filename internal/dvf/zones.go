@@ -46,8 +46,7 @@ var levels = map[string]level{
 	"section":     {codeField: "code_section", parentField: "code_commune"},
 }
 
-// Niveaux est l'ordre de calcul des zones ; le dernier, de loin le plus long,
-// sert de témoin d'un calcul allé à son terme (voir ZonesAreComputed).
+// Niveaux est l'ordre de calcul des zones, du plus rapide au plus long.
 var Niveaux = []string{"departement", "commune", "section"}
 
 // NiveauxSerie sont les niveaux dotés d'une série annuelle. Les sections en
@@ -438,13 +437,35 @@ func removeStaleZones(ctx context.Context, client *elasticsearch.Client, zonesAl
 	return err
 }
 
-// ZonesAreComputed indique si le calcul des zones est allé à son terme : on
-// teste la présence du dernier niveau calculé (les sections, de loin le plus
-// long, donc celui qu'un redémarrage interrompt).
-func ZonesAreComputed(ctx context.Context, client *elasticsearch.Client, zonesIndex string) (bool, error) {
-	n, err := esx.CountQuery(ctx, client, zonesIndex,
-		map[string]any{"term": map[string]any{"niveau": Niveaux[len(Niveaux)-1]}})
-	return n > 0, err
+// CycleIsFresh indique si le dernier cycle DVF (ingestion, jointure, zones) est
+// allé à son terme il y a moins de `maxAge`.
+//
+// Un calcul complet supprime les zones des calculs précédents : la plus
+// *ancienne* date présente est donc celle du dernier calcul terminé. Des lignes
+// ingérées après elle trahissent un cycle interrompu avant la jointure ou les
+// zones. Une lecture en échec vaut « pas à jour » : mieux vaut un cycle de trop.
+// Une date absente vaut 0 : les lignes d'avant `ingere_le` n'imposent rien.
+func CycleIsFresh(ctx context.Context, client *elasticsearch.Client, dvfIndex, zonesIndex string, maxAge time.Duration) bool {
+	bound := func(index, kind, field string) (float64, error) {
+		var response struct {
+			Aggregations struct {
+				Bound struct {
+					Value float64 `json:"value"`
+				} `json:"bound"`
+			} `json:"aggregations"`
+		}
+		err := esx.Search(ctx, client, index, map[string]any{
+			"size": 0,
+			"aggs": map[string]any{"bound": map[string]any{kind: map[string]any{"field": field}}},
+		}, &response)
+		return response.Aggregations.Bound.Value, err
+	}
+	computed, err := bound(zonesIndex, "min", "calcule_le")
+	if err != nil || time.Since(time.UnixMilli(int64(computed))) > maxAge {
+		return false
+	}
+	ingested, err := bound(dvfIndex, "max", "ingere_le")
+	return err == nil && ingested <= computed
 }
 
 // LatestCalculeLe retourne la date du dernier calcul des zones, ou nil si
