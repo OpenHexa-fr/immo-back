@@ -1,6 +1,6 @@
 module github.com/openhexa-fr/immo-back
 
-go 1.25
+go 1.27
 
 require (
 	github.com/elastic/go-elasticsearch/v9 v9.4.3

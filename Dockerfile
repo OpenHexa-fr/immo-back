@@ -2,7 +2,7 @@
 # immo-back/ côte à côte), car core n'est pas encore publié comme module Go
 # versionné (voir le `replace` de go.mod).
 #   docker build -f immo-back/Dockerfile -t openhexa-immo-back .
-FROM golang:1.25 AS build
+FROM golang:1.27 AS build
 WORKDIR /src
 COPY core/ core/
 COPY immo-back/ immo-back/
