@@ -583,7 +583,7 @@ type Bucket struct {
 	PrixM2P75    *float64 `json:"prix_m2_p75"`
 	NbMutations  int64    `json:"nb_mutations"`
 	// Statistique DPE : indépendante de la catégorie (un DPE ne concerne que le
-	// bâti) ; absente du repli à la volée.
+	// bâti).
 	DPEPartPassoire    *float64 `json:"dpe_part_passoire"`
 	DPENbAvecEtiquette *int64   `json:"dpe_nb_avec_etiquette"`
 

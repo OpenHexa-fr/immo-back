@@ -3,7 +3,6 @@ package dvf
 import (
 	"encoding/json"
 	"net/http"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -172,27 +171,6 @@ func TestParcelleMutationsGroupsLotsByMutation(t *testing.T) {
 	}
 	if !strings.Contains(string(recorder.Requests()[0].Body), `{"exists":{"field":"valeur_fonciere"}}`) {
 		t.Error("les mutations sans valeur foncière doivent être exclues")
-	}
-}
-
-func TestAggregatePrixCarteComputesMedianAndDropsEmptyBuckets(t *testing.T) {
-	client, recorder := estest.New(t, func(w http.ResponseWriter, r *http.Request) {
-		estest.JSON(w, 200, map[string]any{"aggregations": map[string]any{"by_zone": map[string]any{"buckets": []any{
-			map[string]any{"key": "59350", "doc_count": 12, "prix_median": map[string]any{"values": map[string]any{"50.0": 2512.3456}},
-				"label": map[string]any{"hits": map[string]any{"hits": []any{map[string]any{"_source": map[string]any{"commune": "Lille"}}}}}},
-			map[string]any{"key": "59000", "doc_count": 0, "prix_median": map[string]any{"values": map[string]any{"50.0": nil}}},
-		}}}})
-	})
-
-	buckets, err := AggregatePrixCarte(t.Context(), client, "idx", "commune", ptr("59"), nil)
-
-	want := []Bucket{{Code: "59350", Label: "Lille", PrixM2Median: 2512.35, NbMutations: 12}}
-	if err != nil || !reflect.DeepEqual(buckets, want) {
-		t.Fatalf("buckets=%+v err=%v", buckets, err)
-	}
-	body := string(recorder.Requests()[0].Body)
-	if !strings.Contains(body, `{"term":{"code_departement":"59"}}`) || !strings.Contains(body, `{"exists":{"field":"prix_m2"}}`) {
-		t.Errorf("requête : %s", body)
 	}
 }
 

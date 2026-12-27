@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -246,24 +245,25 @@ func TestPrixCarteRequiresTheParentZone(t *testing.T) {
 	}
 }
 
-func TestPrixCarteFallsBackToOnTheFlyAggregation(t *testing.T) {
-	var aggregated atomic.Bool
-	server, _ := newServer(t, nil, func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "dvf-zones") {
-			estest.JSON(w, 200, map[string]any{"hits": map[string]any{"hits": []any{}}})
-			return
+func TestPrixCarteNeverFillsAnEmptyCategoryWithAnother(t *testing.T) {
+	server, recorder := newServer(t, nil, zonesHandler(map[string]any{"niveau": "commune", "code": "75101", "prix_m2_median_bati": 12000}))
+
+	response := get(server.Handler(), "/api/v1/dvf/prix-carte?niveau=commune&code_departement=75&categorie=terrain")
+
+	if response.Code != 200 || !strings.Contains(response.Body.String(), `"buckets":[]`) || len(recorder.Requests()) != 1 {
+		t.Errorf("requêtes=%d corps=%s", len(recorder.Requests()), response.Body)
+	}
+}
+
+// Des paramètres qu'Elasticsearch refuse sont une erreur du client, pas du serveur.
+func TestElasticsearchBadRequestIsReportedAs400(t *testing.T) {
+	for status, want := range map[int]int{400: 400, 500: 500, 503: 500} {
+		server, _ := newServer(t, nil, func(w http.ResponseWriter, r *http.Request) {
+			estest.JSON(w, status, map[string]any{"error": "x"})
+		})
+		if response := get(server.Handler(), "/api/v1/dvf/search?date_mutation_min=abc"); response.Code != want {
+			t.Errorf("ES %d : statut=%d, attendu %d", status, response.Code, want)
 		}
-		aggregated.Store(true)
-		estest.JSON(w, 200, map[string]any{"aggregations": map[string]any{"by_zone": map[string]any{"buckets": []any{
-			map[string]any{"key": "59", "doc_count": 3, "prix_median": map[string]any{"values": map[string]any{"50.0": 2500.0}}},
-		}}}})
-	})
-
-	response := get(server.Handler(), "/api/v1/dvf/prix-carte?niveau=departement")
-
-	if !aggregated.Load() || !strings.Contains(response.Body.String(), `"calcule_le":null`) ||
-		!strings.Contains(response.Body.String(), `"code":"59"`) {
-		t.Errorf("corps : %s", response.Body)
 	}
 }
 

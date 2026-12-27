@@ -92,16 +92,15 @@ type prixCarteResponse struct {
 	Niveau    string       `json:"niveau"`
 	Categorie *string      `json:"categorie"`
 	Buckets   []dvf.Bucket `json:"buckets"`
-	// Date du dernier calcul des zones — nil quand la réponse vient du repli à la volée.
+	// Date du dernier calcul des zones — nil quand aucune zone ne répond.
 	CalculeLe *string `json:"calcule_le"`
 }
 
 // prixCarte : prix médian au m² par zone, pour la choroplèthe de la carte.
 //
-// Servi depuis l'index de zones pré-agrégé. Tant que ce calcul n'a jamais
-// tourné (index vide), on retombe sur l'agrégation à la volée : la carte reste
-// fonctionnelle, simplement plus lente. Chaque niveau doit être filtré par le
-// niveau parent pour ne pas agréger la France entière en une requête.
+// Servi depuis l'index de zones pré-agrégé : une zone sans vente de la
+// catégorie demandée est absente, jamais complétée par un prix d'une autre
+// catégorie. Chaque niveau se filtre par son niveau parent.
 func (s *Server) prixCarte(w http.ResponseWriter, r *http.Request) {
 	q := newQuery(r.URL.Query())
 	niveau := q.literal("niveau", "", "departement", "commune", "section")
@@ -135,14 +134,6 @@ func (s *Server) prixCarte(w http.ResponseWriter, r *http.Request) {
 	for _, zone := range zones {
 		if bucket := dvf.Aplatir(zone, categorie); bucket != nil {
 			buckets = append(buckets, *bucket)
-		}
-	}
-	if len(buckets) == 0 {
-		// Repli tant que les zones n'ont jamais été calculées.
-		buckets, err = dvf.AggregatePrixCarte(c, s.ES, s.alias("dvf"), niveau, codeDepartement, codeCommune)
-		if err != nil {
-			internalError(w, r, err)
-			return
 		}
 	}
 	var calculeLe *string

@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/elastic/go-elasticsearch/v9"
 
+	"github.com/openhexa-fr/core/es"
 	"github.com/openhexa-fr/core/httpx"
 
 	"github.com/openhexa-fr/immo-back/internal/httpcache"
@@ -99,6 +101,12 @@ func writeDetail(w http.ResponseWriter, r *http.Request, status int, detail any)
 func internalError(w http.ResponseWriter, r *http.Request, err error) {
 	if r.Context().Err() != nil {
 		return // client parti : rien à lui répondre
+	}
+	var apiErr *es.APIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest {
+		slog.Warn("request_rejected", "method", r.Method, "path", r.URL.Path, "error", err.Error())
+		writeDetail(w, r, http.StatusBadRequest, "Paramètres de requête invalides")
+		return
 	}
 	slog.Error("request_failed", "method", r.Method, "path", r.URL.Path, "error", err.Error())
 	writeDetail(w, r, http.StatusInternalServerError, "Internal Server Error")
