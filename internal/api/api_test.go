@@ -351,3 +351,11 @@ func TestDPESearchFollowsTheOpaqueCursor(t *testing.T) {
 		t.Errorf("le curseur renvoyé en next_cursor doit être accepté : %+v", recorder.Requests())
 	}
 }
+
+// La réutilisation de DVF interdit l'indexation par les moteurs de recherche.
+func TestResponsesForbidIndexing(t *testing.T) {
+	server, _ := newServer(t, nil, nil)
+	if got := get(server.Handler(), "/api/v1/dvf/search").Header().Get("X-Robots-Tag"); got != "noindex" {
+		t.Errorf("X-Robots-Tag = %q", got)
+	}
+}

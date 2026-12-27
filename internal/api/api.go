@@ -69,6 +69,8 @@ func writeJSON(w http.ResponseWriter, r *http.Request, status int, body any) {
 	}
 	payload = append(payload, '\n')
 	w.Header().Set("Content-Type", "application/json")
+	// DVF : pas d'indexation par les moteurs de recherche.
+	w.Header().Set("X-Robots-Tag", "noindex")
 	w.Header().Add("Vary", "Accept-Encoding")
 	if len(payload) >= gzipMinSize && acceptsGzip(r) {
 		var compressed bytes.Buffer
