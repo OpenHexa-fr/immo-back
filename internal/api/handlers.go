@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/openhexa-fr/core/es"
 	"github.com/openhexa-fr/core/models"
@@ -321,9 +322,6 @@ func (s *Server) dpeSearch(w http.ResponseWriter, r *http.Request) {
 		writeDetail(w, r, http.StatusUnprocessableEntity, q.problems)
 		return
 	}
-	// `cursor` est le curseur opaque renvoyé en `next_cursor`. `search_after`
-	// (répétable, valeurs brutes en chaînes, qu'Elasticsearch coerce vers le
-	// type du champ de tri) reste accepté pour les clients existants.
 	var searchAfter []any
 	if cursor := r.URL.Query().Get("cursor"); cursor != "" {
 		values, err := pagination.DecodeCursor(cursor)
@@ -332,10 +330,6 @@ func (s *Server) dpeSearch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		searchAfter = values
-	} else {
-		for _, value := range r.URL.Query()["search_after"] {
-			searchAfter = append(searchAfter, value)
-		}
 	}
 
 	c, cancel := ctx(r)
@@ -350,15 +344,18 @@ func (s *Server) dpeSearch(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r, err)
 		return
 	}
-	// Cette route exposait les valeurs de tri brutes : conservées pour les
-	// clients existants, en plus du curseur opaque.
-	response.NextSearchAfter = page.NextSearchAfter
 	writeJSON(w, r, http.StatusOK, response)
 }
+
+// Au-delà, les données ne sont plus considérées comme à jour : le cycle DVF
+// recalcule les zones tous les 7 jours.
+const fraicheurMax = 14 * 24 * time.Hour
 
 type domainStatus struct {
 	DVF bool `json:"dvf"`
 	DPE bool `json:"dpe"`
+	// AJour : dernier cycle abouti récent. À surveiller de l'extérieur.
+	AJour bool `json:"a_jour"`
 }
 
 // status : indique, pour chaque domaine, si au moins un document a été ingéré.
@@ -376,7 +373,17 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r, err)
 		return
 	}
-	writeJSON(w, r, http.StatusOK, domainStatus{DVF: dvfCount > 0, DPE: dpeCount > 0})
+	calculeLe, err := dvf.LatestCalculeLe(c, s.ES, s.alias("dvf-zones"))
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	status := domainStatus{DVF: dvfCount > 0, DPE: dpeCount > 0}
+	if calculeLe != nil {
+		computed, err := time.Parse(time.RFC3339, *calculeLe)
+		status.AJour = err == nil && time.Since(computed) < fraicheurMax
+	}
+	writeJSON(w, r, http.StatusOK, status)
 }
 
 // nonEmpty traite un paramètre vide comme absent (`?code_commune=`).

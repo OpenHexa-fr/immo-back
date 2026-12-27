@@ -15,6 +15,7 @@ import (
 	"github.com/openhexa-fr/core/httpx"
 	"github.com/openhexa-fr/core/pagination"
 
+	"github.com/openhexa-fr/immo-back/internal/dvf"
 	"github.com/openhexa-fr/immo-back/internal/httpcache"
 )
 
@@ -112,7 +113,14 @@ func TestMissingVersionDisablesTheETagButKeepsCaching(t *testing.T) {
 }
 
 func TestStatusIsNeverCached(t *testing.T) {
+	computed := ""
 	server, _ := newServer(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/_search") {
+			estest.JSON(w, 200, map[string]any{"hits": map[string]any{"hits": []any{
+				map[string]any{"_source": map[string]any{"calcule_le": computed}},
+			}}})
+			return
+		}
 		count := 0
 		if strings.Contains(r.URL.Path, "-dvf") {
 			count = 5
@@ -120,10 +128,14 @@ func TestStatusIsNeverCached(t *testing.T) {
 		estest.JSON(w, 200, map[string]any{"count": count})
 	})
 
-	response := get(server.Handler(), "/api/v1/status")
+	for age, want := range map[time.Duration]string{time.Hour: "true", 20 * 24 * time.Hour: "false"} {
+		computed = dvf.CalculeLe(time.Now().Add(-age))
+		response := get(server.Handler(), "/api/v1/status")
 
-	if response.Header().Get("Cache-Control") != "no-store" || strings.TrimSpace(response.Body.String()) != `{"dvf":true,"dpe":false}` {
-		t.Errorf("en-têtes=%v corps=%s", response.Header(), response.Body)
+		if response.Header().Get("Cache-Control") != "no-store" ||
+			strings.TrimSpace(response.Body.String()) != `{"dvf":true,"dpe":false,"a_jour":`+want+`}` {
+			t.Errorf("en-têtes=%v corps=%s", response.Header(), response.Body)
+		}
 	}
 }
 

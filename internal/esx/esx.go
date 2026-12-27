@@ -4,12 +4,9 @@
 package esx
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"strings"
 	"time"
 
 	"github.com/elastic/go-elasticsearch/v9"
@@ -18,27 +15,11 @@ import (
 	"github.com/openhexa-fr/core/es"
 )
 
-func body(v any) (io.Reader, error) {
-	payload, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	return bytes.NewReader(payload), nil
-}
-
-func check(res *esapi.Response) error {
-	if !res.IsError() {
-		return nil
-	}
-	payload, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-	return &es.APIError{Status: res.StatusCode, Body: strings.TrimSpace(string(payload))}
-}
-
 // Search exécute `request` sur `index` (vide : requête point-in-time, sans
 // index) et décode la réponse dans `out`. Les nombres sont décodés en
 // json.Number quand `out` contient des `any`.
 func Search(ctx context.Context, client *elasticsearch.Client, index string, request map[string]any, out any) error {
-	reader, err := body(request)
+	reader, err := es.JSONBody(request)
 	if err != nil {
 		return err
 	}
@@ -51,7 +32,7 @@ func Search(ctx context.Context, client *elasticsearch.Client, index string, req
 		return err
 	}
 	defer res.Body.Close()
-	if err := check(res); err != nil {
+	if err := es.CheckResponse(res); err != nil {
 		return err
 	}
 	decoder := json.NewDecoder(res.Body)
@@ -87,7 +68,7 @@ func SearchHits[T any](ctx context.Context, client *elasticsearch.Client, index 
 
 // CountQuery retourne le nombre de documents de `index` répondant à `query`.
 func CountQuery(ctx context.Context, client *elasticsearch.Client, index string, query map[string]any) (int64, error) {
-	reader, err := body(map[string]any{"query": query})
+	reader, err := es.JSONBody(map[string]any{"query": query})
 	if err != nil {
 		return 0, err
 	}
@@ -96,7 +77,7 @@ func CountQuery(ctx context.Context, client *elasticsearch.Client, index string,
 		return 0, err
 	}
 	defer res.Body.Close()
-	if err := check(res); err != nil {
+	if err := es.CheckResponse(res); err != nil {
 		return 0, err
 	}
 	var response struct {
@@ -119,7 +100,7 @@ func OpenPointInTime(ctx context.Context, client *elasticsearch.Client, index, k
 		return "", err
 	}
 	defer res.Body.Close()
-	if err := check(res); err != nil {
+	if err := es.CheckResponse(res); err != nil {
 		return "", err
 	}
 	var response struct {
@@ -134,7 +115,7 @@ func OpenPointInTime(ctx context.Context, client *elasticsearch.Client, index, k
 // ClosePointInTime ferme un point-in-time. Les erreurs sont ignorées : un PIT
 // non fermé expire de lui-même à l'issue de son keep-alive.
 func ClosePointInTime(ctx context.Context, client *elasticsearch.Client, id string) {
-	reader, err := body(map[string]any{"id": id})
+	reader, err := es.JSONBody(map[string]any{"id": id})
 	if err != nil {
 		return
 	}
@@ -164,7 +145,7 @@ func SetMeta(ctx context.Context, client *elasticsearch.Client, index, key strin
 		return err
 	}
 	meta[key] = value
-	reader, err := body(map[string]any{"_meta": meta})
+	reader, err := es.JSONBody(map[string]any{"_meta": meta})
 	if err != nil {
 		return err
 	}
@@ -173,7 +154,7 @@ func SetMeta(ctx context.Context, client *elasticsearch.Client, index, key strin
 		return err
 	}
 	defer res.Body.Close()
-	return check(res)
+	return es.CheckResponse(res)
 }
 
 func allMeta(ctx context.Context, client *elasticsearch.Client, index string) (map[string]any, error) {
@@ -182,7 +163,7 @@ func allMeta(ctx context.Context, client *elasticsearch.Client, index string) (m
 		return nil, err
 	}
 	defer res.Body.Close()
-	if err := check(res); err != nil {
+	if err := es.CheckResponse(res); err != nil {
 		return nil, err
 	}
 	var response map[string]struct {
@@ -232,7 +213,7 @@ func Float(value any) *float64 {
 // DeleteByQuery supprime les documents de `index` répondant à `query` et
 // retourne leur nombre.
 func DeleteByQuery(ctx context.Context, client *elasticsearch.Client, index string, query map[string]any) (int64, error) {
-	reader, err := body(map[string]any{"query": query})
+	reader, err := es.JSONBody(map[string]any{"query": query})
 	if err != nil {
 		return 0, err
 	}
@@ -242,7 +223,7 @@ func DeleteByQuery(ctx context.Context, client *elasticsearch.Client, index stri
 		return 0, err
 	}
 	defer res.Body.Close()
-	if err := check(res); err != nil {
+	if err := es.CheckResponse(res); err != nil {
 		return 0, err
 	}
 	var response struct {

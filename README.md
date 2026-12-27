@@ -50,8 +50,8 @@ explicites inclus) : la réécriture est transparente pour `immo-front`.
 | `GET /api/v1/dvf/prix-carte` | choroplèthe : `niveau`, `code_departement`/`code_commune`, `categorie` |
 | `GET /api/v1/dvf/prix-serie` | série annuelle d'une zone |
 | `GET /api/v1/dvf/zone` | agrégat global d'une zone |
-| `GET /api/v1/dpe/search` | `commune`, `code_postal`, `etiquette_dpe`*, `cursor` ou `search_after`*, `size` |
-| `GET /api/v1/status` | `{"dvf": bool, "dpe": bool}` |
+| `GET /api/v1/dpe/search` | `commune`, `code_postal`, `etiquette_dpe`*, `cursor`, `size` |
+| `GET /api/v1/status` | `{"dvf": bool, "dpe": bool, "a_jour": bool}` (`a_jour` : zones calculées depuis moins de 14 jours) |
 
 \* paramètre répétable.
 
